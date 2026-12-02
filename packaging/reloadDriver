@@ -1,0 +1,30 @@
+#!/bin/sh
+# reloadDriver -- load the Thunderbolt driver the system has now, right
+# after mbp143-thunderbolt-dkms was installed, upgraded or removed, so
+# that no restart is needed. Run as root by the packages: pacman's hooks
+# 72-mbp143-thunderbolt-*.hook (after DKMS has built or removed the
+# driver), the deb's postinst and prerm.
+#
+# Does nothing when the driver is not loaded: its next load takes the
+# new one. Does not reload, and says so, while a Thunderbolt device or
+# another computer is connected: a reload disconnects it.
+
+p=mbp143-thunderbolt-dkms
+grep -q '^thunderbolt ' /proc/modules || exit 0
+
+# Connected devices are <domain>-<route> with a route other than 0;
+# 0-0 and 1-0 are the controllers themselves.
+if ls /sys/bus/thunderbolt/devices 2>/dev/null |
+	grep -Eq '^[0-9]+-[0-9a-f]*[1-9a-f][0-9a-f]*$'; then
+	echo "$p: a Thunderbolt device is connected, and reloading the Thunderbolt driver would disconnect it, so it was not reloaded. To reload it when that suits you:"
+	echo "  sudo modprobe -r thunderbolt_net thunderbolt && sudo modprobe thunderbolt"
+	exit 0
+fi
+
+modprobe -r -q thunderbolt_net
+if modprobe -r thunderbolt && modprobe thunderbolt; then
+	echo "$p: Thunderbolt driver reloaded, now $(modinfo -n thunderbolt)"
+else
+	echo "$p: reloading the Thunderbolt driver failed; restart the computer to use the one now installed" >&2
+fi
+exit 0

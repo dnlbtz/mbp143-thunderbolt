@@ -1,0 +1,739 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Thunderbolt driver - power off idle Alpine Ridge controllers on Macs
+ *
+ * Copyright (C) 2026 Daniel Betz <dnlbtz@gmail.com>
+ *
+ * On Macs with Alpine Ridge the firmware can cut a Thunderbolt controller's
+ * power, in the branch it runs for macOS (and for Linux, which answers
+ * _OSI("Darwin")). The root port's _PS3 cuts both power rails, Thunderbolt
+ * and USB, when the NHI's and the xHCI's RTPC methods have been called with
+ * 0 and the downstream ports of both have been put into D3 since. The
+ * _PS0 methods of the upstream port, the NHI and the xHCI bring the power
+ * back and wait for the links.
+ *
+ * Nothing in Linux calls RTPC, so the controller stays powered for good.
+ * This lets the host router runtime suspend when nothing is connected to
+ * it and, once the NHI and the xHCI are both runtime suspended and no USB
+ * device is connected to the xHCI, clears both RTPC flags and takes the
+ * two downstream ports through D3 again, the NHI's first: the last of them
+ * keeps both rails on until the root port cuts them.
+ *
+ * The controller cannot signal a plug while it is off, and the xHCI's PME
+ * does not reach the CPU on these machines. The firmware's hot plug GPE
+ * does fire on every plug and unplug and sends Notify(NHI0, 0); its
+ * handler sets RTPC back to 1, resumes the NHI (which powers the chain)
+ * and holds the xHCI resumed for apple_hold_ms, so that a USB device has
+ * time to connect. The same GPE also fires when the power off cuts the
+ * rails; those notifies are ignored.
+ *
+ * The root port itself keeps its power, so the PCI core would take the
+ * devices below it for D3hot and read their config space directly; a
+ * read of a controller without power resets the machine. They are marked
+ * D3cold before the cut, so that the PCI core resumes the chain first:
+ * the upstream port's _PS0 brings the power back.
+ *
+ * The bridges of the chain are cut the way macOS cuts them: each one's
+ * _PS3 is evaluated with the bridge in D0, without the D3hot that Linux's
+ * PCI core writes first. After a cut in Linux's order a power-up within
+ * about 2.5 s left the NHI's configuration wiped once the PCI core had
+ * restored it; in macOS's order the controller can be powered up again at
+ * once. The cut is the root port's runtime suspend, made here and
+ * nowhere else: RTPC is set back to 1 right after it, so a later suspend
+ * of the root port on its own does not cut again. A chain powered up
+ * without the NHI (by a config space read) is taken down again here once
+ * the upstream port is idle.
+ *
+ * Before system sleep, hibernation and power off the controller is
+ * powered up again: the firmware resets the machine at _PTS when it finds
+ * the controller off.
+ */
+
+#include <linux/acpi.h>
+#include <linux/delay.h>
+#include <linux/dmi.h>
+#include <linux/pci.h>
+#include <linux/platform_data/x86/apple.h>
+#include <linux/pm_domain.h>
+#include <linux/pm_runtime.h>
+#include <linux/suspend.h>
+#include <linux/workqueue.h>
+
+#include "nhi.h"
+#include "tb.h"
+
+static int apple_rtd3 = -1;
+module_param(apple_rtd3, int, 0444);
+MODULE_PARM_DESC(apple_rtd3,
+		 "power off idle Alpine Ridge controllers on Macs: 1 on every Mac whose firmware has RTPC, 0 never, -1 on the MacBookPro14,3 only (default: -1)");
+
+static unsigned int apple_hold_ms = 5000;
+module_param(apple_hold_ms, uint, 0644);
+MODULE_PARM_DESC(apple_hold_ms,
+		 "keep the xHCI resumed this long after a plug notify (ms, default: 5000)");
+
+#define APPLE_OFF_DELAY_MS	1000
+#define APPLE_QUIET_MS		1000
+/* Between the downstream ports' D3 and the cut, as on macOS */
+#define APPLE_PRECUT_MS		500
+
+/**
+ * struct tb_apple - one Alpine Ridge controller on a Mac
+ * @list: in apple_list
+ * @nhi: the NHI
+ * @nhi_pdev: the NHI's PCI device
+ * @xhci: the xHCI of the same controller (a reference is held)
+ * @ups: the upstream port, whose _PS0 powers the controller up
+ * @lock: serializes power off, power on and the hold
+ * @off: the chain was taken down and its power cut
+ * @repowered: something other than the NHI has powered the chain up
+ *	       again since the cut (a config space read, say)
+ * @removing: tb_apple_remove() has started
+ * @held: the xHCI is held resumed after a notify
+ * @sleeping: system sleep is in progress, keep everything on
+ * @pm_held: the PM notifier holds the NHI and the xHCI resumed
+ * @notify: the notify handler is installed
+ * @quiet: the power off is in progress, its own notifies are ignored
+ * @quiet_until: and until then (jiffies)
+ * @wake_work: handles a plug notify
+ * @release_work: ends the hold of the xHCI
+ * @off_work: powers the controller off when idle
+ * @pm_nb: system sleep notifier
+ */
+struct tb_apple {
+	struct list_head list;
+	struct tb_nhi *nhi;
+	struct pci_dev *nhi_pdev;
+	struct pci_dev *xhci;
+	struct pci_dev *ups;
+	struct mutex lock;
+	bool off;
+	bool repowered;
+	bool removing;
+	bool held;
+	bool sleeping;
+	bool pm_held;
+	bool notify;
+	bool quiet;
+	unsigned long quiet_until;
+	struct work_struct wake_work;
+	struct delayed_work release_work;
+	struct delayed_work off_work;
+	struct notifier_block pm_nb;
+};
+
+static LIST_HEAD(apple_list);
+static DEFINE_MUTEX(apple_list_lock);
+
+/*
+ * The controller's state, if the driver powers it off. Callers use the
+ * pointer after apple_list_lock is dropped. tb_apple_remove() frees the
+ * state only with the NHI resumed and held, and the callers that
+ * dereference it run only while the NHI or the bridges above it change
+ * their runtime PM state: the NHI's runtime PM callbacks,
+ * tb_apple_usb_busy() from the domain's runtime suspend, and the
+ * bridges' callbacks through apple_find_bridge(). Of those bridges the
+ * upstream port is above the NHI, and the xHCI's downstream port above
+ * the xHCI, which tb_apple_remove() resumes too. tb_apple_rtd3() only
+ * tests the pointer.
+ */
+static struct tb_apple *apple_find(struct tb_nhi *nhi)
+{
+	struct tb_apple *ap;
+
+	guard(mutex)(&apple_list_lock);
+	list_for_each_entry(ap, &apple_list, list)
+		if (ap->nhi == nhi)
+			return ap;
+	return NULL;
+}
+
+/**
+ * tb_apple_rtd3() - Is the controller powered off when idle
+ * @nhi: the NHI
+ *
+ * Return: %true if this NHI is an Alpine Ridge on a Mac whose firmware
+ * can power it off and the driver does.
+ */
+bool tb_apple_rtd3(struct tb_nhi *nhi)
+{
+	return apple_find(nhi);
+}
+
+static void apple_set_rtpc(struct tb_apple *ap, u64 val)
+{
+	acpi_handle h;
+	acpi_status status;
+
+	h = ACPI_HANDLE(&ap->nhi_pdev->dev);
+	status = acpi_execute_simple_method(h, "RTPC", val);
+	if (ACPI_FAILURE(status))
+		pci_warn(ap->nhi_pdev, "RTPC(%llu) failed: %s\n", val,
+			 acpi_format_exception(status));
+	h = ACPI_HANDLE(&ap->xhci->dev);
+	status = acpi_execute_simple_method(h, "RTPC", val);
+	if (ACPI_FAILURE(status))
+		pci_warn(ap->xhci, "RTPC(%llu) failed: %s\n", val,
+			 acpi_format_exception(status));
+}
+
+static int apple_is_usb_device(struct device *dev, void *data)
+{
+	return dev->type && dev->type->name &&
+	       !strcmp(dev->type->name, "usb_device");
+}
+
+static int apple_root_hub_busy(struct device *dev, void *data)
+{
+	if (!apple_is_usb_device(dev, NULL))
+		return 0;
+	/* A USB device below the root hub: something is connected */
+	return device_for_each_child(dev, NULL, apple_is_usb_device);
+}
+
+/* No USB device is connected to either root hub of the xHCI */
+static bool apple_xhci_empty(struct tb_apple *ap)
+{
+	return !device_for_each_child(&ap->xhci->dev, NULL, apple_root_hub_busy);
+}
+
+/**
+ * tb_apple_usb_busy() - Does a USB device keep the controller powered
+ * @nhi: the NHI
+ *
+ * While one does, the NHI stays in D0: the firmware gives it no state
+ * of its own on a powered controller (macOS cuts the Thunderbolt rail
+ * instead), and after the NHI had been in D3hot with the controller
+ * powered, the host router no longer answered after the next power-up
+ * until a cold boot.
+ */
+bool tb_apple_usb_busy(struct tb_nhi *nhi)
+{
+	struct tb_apple *ap = apple_find(nhi);
+
+	return ap && !apple_xhci_empty(ap);
+}
+
+static void apple_wait_suspended(struct device *dev)
+{
+	int i;
+
+	for (i = 0; i < 100 && !pm_runtime_suspended(dev); i++)
+		msleep(20);
+}
+
+static int apple_set_d3cold(struct pci_dev *pdev, void *data)
+{
+	/* What the PCI core does below a bridge it has put into D3cold */
+	if (pm_runtime_suspended(&pdev->dev))
+		pdev->current_state = PCI_D3cold;
+	return 0;
+}
+
+static void apple_off_work(struct work_struct *work)
+{
+	struct tb_apple *ap = container_of(to_delayed_work(work),
+					   struct tb_apple, off_work);
+	struct pci_dev *dsb0 = pci_upstream_bridge(ap->nhi_pdev);
+	struct pci_dev *dsb2 = pci_upstream_bridge(ap->xhci);
+	struct pci_dev *root = pcie_find_root_port(ap->nhi_pdev);
+	struct pci_dev *ups = ap->ups;
+
+	guard(mutex)(&ap->lock);
+
+	/* Cut again what came up without the NHI */
+	if ((ap->off && !READ_ONCE(ap->repowered)) || ap->held ||
+	    ap->sleeping || READ_ONCE(ap->removing))
+		return;
+	/* The NHI's runtime suspend schedules this again */
+	if (!pm_runtime_suspended(&ap->nhi_pdev->dev))
+		return;
+	/* A plug or unplug schedules this again */
+	if (!apple_xhci_empty(ap)) {
+		pci_dbg(ap->nhi_pdev, "USB device connected, keeping power\n");
+		return;
+	}
+	/* The suspend of the xHCI's downstream port schedules this again */
+	if (!pm_runtime_suspended(&ap->xhci->dev))
+		return;
+	if (!dsb0 || !dsb2 || !ups || !root)
+		return;
+
+	/*
+	 * Both downstream ports go through D3 again with RTPC 0, the
+	 * NHI's first: its _PS3 gives up the Thunderbolt rail, the xHCI
+	 * port's _PS3 then finds both given up and keeps both rails on
+	 * for the root port's _PS3, which cuts them. The root port is held
+	 * until the upstream port has suspended and the chain below it is
+	 * marked D3cold.
+	 */
+	WRITE_ONCE(ap->quiet, true);
+	pm_runtime_get_sync(&dsb0->dev);
+	pm_runtime_get_sync(&dsb2->dev);
+	pm_runtime_get_noresume(&root->dev);
+	/*
+	 * The upstream port is held too, so that the downstream ports
+	 * settle in D3 for APPLE_PRECUT_MS before the cut: macOS waits
+	 * about 500 ms there.
+	 */
+	pm_runtime_get_noresume(&ups->dev);
+	apple_set_rtpc(ap, 0);
+	ap->off = true;
+	pm_runtime_put(&dsb0->dev);
+	apple_wait_suspended(&dsb0->dev);
+	pm_runtime_put(&dsb2->dev);
+	apple_wait_suspended(&dsb2->dev);
+	msleep(APPLE_PRECUT_MS);
+	pm_runtime_put(&ups->dev);
+	apple_wait_suspended(&ups->dev);
+	if (pm_runtime_suspended(&ups->dev)) {
+		pci_walk_bus(root->subordinate, apple_set_d3cold, NULL);
+		WRITE_ONCE(ap->repowered, false);
+		pm_runtime_put_sync_suspend(&root->dev);
+		/*
+		 * RTPC 1 as soon as the rails are cut: the flags only matter
+		 * at the root port's _PS3, and with them set a later suspend
+		 * of the root port on its own (after a config space read
+		 * powered the chain up, say) does not cut again unseen; the
+		 * upstream port's suspend schedules a cut here instead.
+		 */
+		apple_set_rtpc(ap, 1);
+		if (!pm_runtime_suspended(&root->dev)) {
+			ap->off = false;
+			WRITE_ONCE(ap->repowered, false);
+			pci_warn(ap->nhi_pdev,
+				 "root port did not suspend, keeping power\n");
+		}
+	} else {
+		apple_set_rtpc(ap, 1);
+		ap->off = false;
+		WRITE_ONCE(ap->repowered, false);
+		pci_warn(ap->nhi_pdev,
+			 "upstream port did not suspend, keeping power\n");
+		pm_runtime_put(&root->dev);
+	}
+	/* The GPE fires for the cut too, a little later */
+	WRITE_ONCE(ap->quiet_until,
+		   jiffies + msecs_to_jiffies(APPLE_QUIET_MS));
+	WRITE_ONCE(ap->quiet, false);
+	if (ap->off)
+		pci_info(ap->nhi_pdev, "powering the controller off\n");
+}
+
+/*
+ * The bridges of the chain (the root port, the upstream port, the NHI's
+ * and the xHCI's downstream ports) get a power domain of their own:
+ * the PCI bus's power operations, but a runtime suspend in macOS's
+ * order. macOS evaluates a bridge's _PS3 with the bridge in D0 and
+ * writes its PMCSR only when it is armed for wake (IOPCIFamily
+ * IOPCIDevice::setPCIPowerState); Linux's PCI core puts it into D3hot
+ * first. Here the port driver suspends, the config space is saved, and
+ * the PCI core is told the bridge is in D3hot already, so that
+ * pci_set_power_state() skips the PMCSR write and only evaluates _PS3.
+ * The resume is the PCI bus's own (_PS0, then the config restored).
+ *
+ * The upstream port's _PS0 powers the controller up whatever RTPC says.
+ * When that happens without the NHI (a config space read below it), the
+ * chain is marked repowered, and once the upstream port has suspended
+ * again the power off runs once more: the root port's own _PS3 does not
+ * cut with RTPC 1.
+ */
+static struct dev_pm_domain apple_bridge_pm_domain;
+
+/* The controller whose upstream port or xHCI's downstream port this is */
+static struct tb_apple *apple_find_bridge(struct pci_dev *pdev)
+{
+	struct tb_apple *ap;
+
+	guard(mutex)(&apple_list_lock);
+	list_for_each_entry(ap, &apple_list, list)
+		if (ap->ups == pdev || pci_upstream_bridge(ap->xhci) == pdev)
+			return ap;
+	return NULL;
+}
+
+static int apple_bridge_runtime_resume(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct tb_apple *ap = apple_find_bridge(pdev);
+
+	/* Not through the NHI, which would have cleared ap->off */
+	if (ap && ap->ups == pdev && READ_ONCE(ap->off)) {
+		WRITE_ONCE(ap->repowered, true);
+		pci_dbg(ap->nhi_pdev, "powered up without the NHI\n");
+	}
+	return pci_bus_type.pm->runtime_resume(dev);
+}
+
+/*
+ * The upstream port: power off again what came up without the NHI.
+ * The xHCI's downstream port: the xHCI has suspended, which the power
+ * off waits for. It may do so long after the NHI, when something held
+ * it resumed (its power/control, set to "on" on AC by TLP, say).
+ */
+static void apple_bridge_suspended(struct pci_dev *pdev)
+{
+	struct tb_apple *ap = apple_find_bridge(pdev);
+	bool again;
+
+	if (!ap || READ_ONCE(ap->removing))
+		return;
+	if (pdev == ap->ups)
+		again = READ_ONCE(ap->repowered);
+	else
+		again = !READ_ONCE(ap->off) && !READ_ONCE(ap->quiet);
+	if (again)
+		mod_delayed_work(system_dfl_wq, &ap->off_work,
+				 msecs_to_jiffies(APPLE_OFF_DELAY_MS));
+}
+
+static int apple_bridge_runtime_suspend(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
+	int ret;
+
+	if (!dev->driver) {
+		ret = pci_bus_type.pm->runtime_suspend(dev);
+		if (!ret)
+			apple_bridge_suspended(pdev);
+		return ret;
+	}
+	if (pm && pm->runtime_suspend) {
+		ret = pm->runtime_suspend(dev);
+		if (ret)
+			return ret;
+	}
+	pci_save_state(pdev);
+	pdev->current_state = PCI_D3hot;
+	ret = pci_set_power_state(pdev, PCI_D3cold);
+	pci_dbg(pdev, "_PS3 without D3hot (%d), now %s\n", ret,
+		pci_power_name(pdev->current_state));
+	apple_bridge_suspended(pdev);
+	return 0;
+}
+
+static void apple_bridges_domain(struct tb_apple *ap, bool on)
+{
+	struct pci_dev *br[4] = {
+		pci_upstream_bridge(ap->nhi_pdev),
+		pci_upstream_bridge(ap->xhci),
+		ap->ups,
+		pcie_find_root_port(ap->nhi_pdev),
+	};
+	int i;
+
+	if (!apple_bridge_pm_domain.ops.runtime_resume) {
+		apple_bridge_pm_domain.ops = *pci_bus_type.pm;
+		apple_bridge_pm_domain.ops.runtime_suspend =
+			apple_bridge_runtime_suspend;
+		apple_bridge_pm_domain.ops.runtime_resume =
+			apple_bridge_runtime_resume;
+	}
+	for (i = 0; i < 4; i++) {
+		if (!br[i])
+			continue;
+		if (on && !br[i]->dev.pm_domain)
+			br[i]->dev.pm_domain = &apple_bridge_pm_domain;
+		else if (!on && br[i]->dev.pm_domain == &apple_bridge_pm_domain)
+			br[i]->dev.pm_domain = NULL;
+	}
+}
+
+/* Called with ap->lock held */
+static void apple_power_on_locked(struct tb_apple *ap)
+{
+	cancel_delayed_work(&ap->off_work);
+	WRITE_ONCE(ap->repowered, false);
+	if (ap->off) {
+		apple_set_rtpc(ap, 1);
+		ap->off = false;
+		pci_info(ap->nhi_pdev, "powering the controller on\n");
+	}
+}
+
+static void apple_release_work(struct work_struct *work)
+{
+	struct tb_apple *ap = container_of(to_delayed_work(work),
+					   struct tb_apple, release_work);
+
+	scoped_guard(mutex, &ap->lock) {
+		if (!ap->held)
+			return;
+		pm_runtime_put(&ap->xhci->dev);
+		ap->held = false;
+		mod_delayed_work(system_dfl_wq, &ap->off_work,
+				 msecs_to_jiffies(APPLE_OFF_DELAY_MS));
+	}
+}
+
+static void apple_wake_work(struct work_struct *work)
+{
+	struct tb_apple *ap = container_of(work, struct tb_apple, wake_work);
+	struct device *dev = &ap->nhi_pdev->dev;
+
+	scoped_guard(mutex, &ap->lock)
+		apple_power_on_locked(ap);
+
+	/* Powers the chain up through the _PS0 methods */
+	pm_runtime_get_sync(dev);
+
+	scoped_guard(mutex, &ap->lock) {
+		if (apple_hold_ms) {
+			if (!ap->held) {
+				pm_runtime_get(&ap->xhci->dev);
+				ap->held = true;
+			}
+			mod_delayed_work(system_dfl_wq, &ap->release_work,
+					 msecs_to_jiffies(apple_hold_ms));
+		}
+	}
+
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
+	pci_dbg(ap->nhi_pdev, "plug notify\n");
+}
+
+static void apple_notify(acpi_handle handle, u32 event, void *data)
+{
+	struct tb_apple *ap = data;
+
+	if (event != ACPI_NOTIFY_BUS_CHECK && event != ACPI_NOTIFY_DEVICE_CHECK)
+		return;
+	if (READ_ONCE(ap->quiet) ||
+	    time_before(jiffies, READ_ONCE(ap->quiet_until))) {
+		pci_dbg(ap->nhi_pdev, "notify from the power off, ignored\n");
+		return;
+	}
+	queue_work(system_dfl_wq, &ap->wake_work);
+}
+
+/**
+ * tb_apple_runtime_suspend() - The NHI has runtime suspended
+ * @nhi: the NHI, after its domain has been suspended
+ *
+ * Schedules the power off, which waits for the xHCI to suspend too.
+ *
+ * Return: %0
+ */
+int tb_apple_runtime_suspend(struct tb_nhi *nhi)
+{
+	struct tb_apple *ap = apple_find(nhi);
+
+	if (ap)
+		mod_delayed_work(system_dfl_wq, &ap->off_work,
+				 msecs_to_jiffies(APPLE_OFF_DELAY_MS));
+	return 0;
+}
+
+/**
+ * tb_apple_runtime_resume() - The NHI is runtime resuming
+ * @nhi: the NHI; the bridges above it have resumed, so the controller
+ *	 is powered already
+ *
+ * Sets RTPC back to 1 if the controller was off.
+ *
+ * Return: %0
+ */
+int tb_apple_runtime_resume(struct tb_nhi *nhi)
+{
+	struct tb_apple *ap = apple_find(nhi);
+
+	if (ap) {
+		guard(mutex)(&ap->lock);
+		apple_power_on_locked(ap);
+	}
+	return 0;
+}
+
+static int apple_pm_notify(struct notifier_block *nb, unsigned long action,
+			   void *data)
+{
+	struct tb_apple *ap = container_of(nb, struct tb_apple, pm_nb);
+
+	switch (action) {
+	case PM_HIBERNATION_PREPARE:
+	case PM_SUSPEND_PREPARE:
+	case PM_RESTORE_PREPARE:
+		scoped_guard(mutex, &ap->lock) {
+			ap->sleeping = true;
+			apple_power_on_locked(ap);
+		}
+		if (!ap->pm_held) {
+			pm_runtime_get_sync(&ap->nhi_pdev->dev);
+			pm_runtime_get_sync(&ap->xhci->dev);
+			ap->pm_held = true;
+		}
+		break;
+	case PM_POST_HIBERNATION:
+	case PM_POST_SUSPEND:
+	case PM_POST_RESTORE:
+		if (ap->pm_held) {
+			pm_runtime_put(&ap->xhci->dev);
+			pm_runtime_mark_last_busy(&ap->nhi_pdev->dev);
+			pm_runtime_put_autosuspend(&ap->nhi_pdev->dev);
+			ap->pm_held = false;
+		}
+		scoped_guard(mutex, &ap->lock)
+			ap->sleeping = false;
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+/* The xHCI on the other downstream port of the NHI's upstream port */
+static struct pci_dev *apple_find_xhci(struct pci_dev *nhi)
+{
+	struct pci_dev *ups, *pdev = NULL;
+	struct pci_dev *dsb = pci_upstream_bridge(nhi);
+
+	ups = dsb ? pci_upstream_bridge(dsb) : NULL;
+	if (!ups)
+		return NULL;
+
+	for_each_pci_dev(pdev) {
+		dsb = pci_upstream_bridge(pdev);
+		if (pdev->class == PCI_CLASS_SERIAL_USB_XHCI && dsb &&
+		    pci_upstream_bridge(dsb) == ups &&
+		    acpi_has_method(ACPI_HANDLE(&pdev->dev), "RTPC"))
+			return pdev;	/* with a reference */
+	}
+	return NULL;
+}
+
+/**
+ * tb_apple_probe() - Set up power off for an Alpine Ridge on a Mac
+ * @nhi: the NHI, before nhi_probe()
+ * @pdev: the NHI's PCI device
+ *
+ * Return: %true if the NHI is one whose controller the driver powers
+ * off; the caller then gives it the runtime PM operations that call
+ * tb_apple_runtime_suspend() and tb_apple_runtime_resume().
+ */
+bool tb_apple_probe(struct tb_nhi *nhi, struct pci_dev *pdev)
+{
+	struct tb_apple *ap;
+	struct pci_dev *xhci;
+
+	if (!apple_rtd3 || !x86_apple_machine)
+		return false;
+	if (apple_rtd3 < 0 && !dmi_match(DMI_PRODUCT_NAME, "MacBookPro14,3"))
+		return false;
+	switch (pdev->device) {
+	case PCI_DEVICE_ID_INTEL_ALPINE_RIDGE_LP_NHI:
+	case PCI_DEVICE_ID_INTEL_ALPINE_RIDGE_C_4C_NHI:
+	case PCI_DEVICE_ID_INTEL_ALPINE_RIDGE_C_2C_NHI:
+		break;
+	default:
+		return false;
+	}
+	if (!acpi_has_method(ACPI_HANDLE(&pdev->dev), "RTPC"))
+		return false;
+	xhci = apple_find_xhci(pdev);
+	if (!xhci)
+		return false;
+
+	ap = kzalloc_obj(*ap);
+	if (!ap) {
+		pci_dev_put(xhci);
+		return false;
+	}
+	ap->nhi = nhi;
+	ap->nhi_pdev = pdev;
+	ap->xhci = xhci;
+	/* apple_find_xhci() found both */
+	ap->ups = pci_upstream_bridge(pci_upstream_bridge(pdev));
+	apple_bridges_domain(ap, true);
+	mutex_init(&ap->lock);
+	INIT_WORK(&ap->wake_work, apple_wake_work);
+	INIT_DELAYED_WORK(&ap->release_work, apple_release_work);
+	INIT_DELAYED_WORK(&ap->off_work, apple_off_work);
+	ap->pm_nb.notifier_call = apple_pm_notify;
+
+	scoped_guard(mutex, &apple_list_lock)
+		list_add_tail(&ap->list, &apple_list);
+	register_pm_notifier(&ap->pm_nb);
+	return true;
+}
+
+/**
+ * tb_apple_start() - Start listening for plugs
+ * @nhi: the NHI, after nhi_probe() succeeded
+ */
+void tb_apple_start(struct tb_nhi *nhi)
+{
+	struct tb_apple *ap = apple_find(nhi);
+	acpi_status status;
+
+	if (!ap)
+		return;
+
+	/*
+	 * The power off takes the links of both downstream ports down:
+	 * pciehp and acpiphp must not take that for an unplug.
+	 */
+	pci_ignore_hotplug(ap->nhi_pdev);
+	pci_ignore_hotplug(ap->xhci);
+
+	status = acpi_install_notify_handler(ACPI_HANDLE(&ap->nhi_pdev->dev),
+					     ACPI_SYSTEM_NOTIFY, apple_notify,
+					     ap);
+	if (ACPI_FAILURE(status)) {
+		pci_warn(ap->nhi_pdev, "no plug notify, keeping power: %s\n",
+			 acpi_format_exception(status));
+		/* Without the notify a plug would not power it on */
+		tb_apple_remove(nhi);
+		return;
+	}
+	ap->notify = true;
+	pci_info(ap->nhi_pdev, "power off when idle, with %s\n",
+		 pci_name(ap->xhci));
+}
+
+/**
+ * tb_apple_remove() - Undo tb_apple_probe() and tb_apple_start()
+ * @nhi: the NHI
+ *
+ * Leaves the controller powered.
+ */
+void tb_apple_remove(struct tb_nhi *nhi)
+{
+	struct tb_apple *ap = apple_find(nhi);
+	struct pci_dev *xhci;
+
+	if (!ap)
+		return;
+
+	/* Keeps the xHCI's downstream port, and its callbacks, resumed */
+	xhci = ap->xhci;
+	pm_runtime_get_sync(&xhci->dev);
+	WRITE_ONCE(ap->removing, true);
+	if (ap->notify)
+		acpi_remove_notify_handler(ACPI_HANDLE(&ap->nhi_pdev->dev),
+					   ACPI_SYSTEM_NOTIFY, apple_notify);
+	cancel_work_sync(&ap->wake_work);
+	cancel_delayed_work_sync(&ap->off_work);
+	cancel_delayed_work_sync(&ap->release_work);
+
+	scoped_guard(mutex, &ap->lock) {
+		apple_power_on_locked(ap);
+		if (ap->held) {
+			pm_runtime_put(&ap->xhci->dev);
+			ap->held = false;
+		}
+	}
+
+	unregister_pm_notifier(&ap->pm_nb);
+	if (ap->pm_held) {
+		pm_runtime_put(&ap->xhci->dev);
+		pm_runtime_put(&ap->nhi_pdev->dev);
+	}
+	scoped_guard(mutex, &apple_list_lock)
+		list_del(&ap->list);
+	apple_bridges_domain(ap, false);
+	/* Queued by a bridge's suspend before it saw ap->removing */
+	cancel_delayed_work_sync(&ap->off_work);
+	kfree(ap);
+	pm_runtime_put(&xhci->dev);
+	pci_dev_put(xhci);
+}

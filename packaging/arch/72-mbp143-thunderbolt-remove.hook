@@ -1,0 +1,11 @@
+# Load the kernel's own Thunderbolt driver once DKMS (71-dkms-remove) has
+# removed this one, before pacman removes this package's files.
+[Trigger]
+Operation = Remove
+Type = Package
+Target = mbp143-thunderbolt-dkms
+
+[Action]
+Description = Reloading the Thunderbolt driver
+When = PreTransaction
+Exec = /usr/lib/mbp143-thunderbolt/reloadDriver

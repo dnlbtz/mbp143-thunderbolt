@@ -1,0 +1,379 @@
+# mbp143-thunderbolt
+
+Thunderbolt power saving for the 15" MacBook Pro of 2017
+(MacBookPro14,3) on Linux, with packages for Arch/CachyOS and for
+Ubuntu.
+
+The machine has two Thunderbolt 3 controllers (Intel Alpine Ridge): one
+for the two USB-C ports on the left, one for the two on the right. Each
+controller has a Thunderbolt part and a USB controller of its own. Under
+Linux both controllers stay powered all the time, also with nothing
+plugged in, and draw about 1.5 W each. macOS switches a controller off
+while nothing is plugged into its ports, and the machine's firmware can
+do that for Linux too, but the kernel never asks it to.
+
+This package replaces the kernel's `thunderbolt` driver with the same
+driver plus that one addition:
+
+- It switches a controller off about 20 s after the last device has been
+  unplugged from its two ports, and on again when something is plugged
+  in. A USB 3 device plugged into a switched-off controller is ready
+  about 1.5 s later, at 5 Gb/s.
+- A USB 3 device plugged into a side with no other USB device on it
+  comes up. With the kernel's own driver, that side's USB controller is
+  runtime suspended by then (the kernel's default for this controller),
+  and the signal with which a new device would wake it does not reach
+  the processor on this machine. Tested on one MacBookPro14,3 with
+  kernel 7.3.6: a USB stick and a USB Ethernet adapter, 12 plugs into
+  the four ports, none there 10 s after the plug; with the USB
+  controller then woken by hand, 11 came up (the stick in one port
+  failed to enumerate). Not tried: waiting longer, USB 2 devices. With
+  this driver the stick, plugged four times into a switched-off
+  controller, was up about 1.5 s after each plug: the driver wakes the
+  USB controller on every plug.
+- It does this on the MacBookPro14,3 only. On any other computer the
+  driver behaves like the kernel's own.
+
+Wi-Fi and sound on the same machine:
+[mbp143-wifi](https://github.com/dnlbtz/mbp143-wifi),
+[mbp143-audio](https://github.com/dnlbtz/mbp143-audio).
+
+## How it performs
+
+The same MacBookPro14,3, idle, nothing plugged into the USB-C ports
+except the charger, the power the machine takes from the charger as its
+SMC reports it (key `PDTR`), four rounds with and without each:
+
+| | saved |
+|---|---|
+| left controller off | 1.52 W |
+| right controller off | 1.60 W |
+| both | 3.1 W |
+
+The charger keeps charging with the controller off: it does not need the
+controller.
+
+## Supported hardware
+
+The MacBookPro14,3 only (15", 2017, Touch Bar):
+
+    $ cat /sys/class/dmi/id/product_name
+    MacBookPro14,3
+
+Alpine Ridge is in all MacBook Pros of 2016 and 2017 (MacBookPro13,1 to
+14,3), in the iMac of 2017 and in the iMac Pro (iMacPro1,1); from 2018
+on Macs have its successor, Titan Ridge. The other Macs with Alpine
+Ridge may offer the same switch in their firmware (the iMac Pro's has
+the same methods), but the driver has only run on the MacBookPro14,3 and
+leaves other Macs alone; see "Other Macs" below.
+
+Tested with: the Arch package on two MacBookPro14,3 under CachyOS
+(kernel 7.3.6), in daily use since 2026-12-01. Switch-ons of both
+controllers, 21 of them 0 to 2 s after a switch-off; a USB 3 stick and a
+USB Ethernet adapter plugged into each side while it was off; the driver
+loaded a second time; hibernation with both controllers off. The Ubuntu
+package's build, install and removal on Ubuntu 26.04 (kernel 7.0.0-44).
+Not yet run on a MacBookPro14,3 with Ubuntu.
+
+## Install
+
+Download the package from the
+[releases](https://github.com/dnlbtz/mbp143-thunderbolt/releases) and
+install it:
+
+    sudo pacman -U mbp143-thunderbolt-dkms-*.pkg.tar.zst  # Arch/CachyOS
+    sudo apt install ./mbp143-thunderbolt-dkms_*.deb      # Ubuntu 26.04
+
+The install builds the driver for every installed kernel with DKMS; on
+Ubuntu that takes the kernel's source package `linux-source`, which apt
+installs with it. Then it reloads the Thunderbolt driver, so the new one
+is in use at once; a restart is not needed. While a Thunderbolt device
+or another computer is connected by Thunderbolt, it does not reload,
+because a reload disconnects it, and says so; reload it yourself when
+that suits you:
+
+    sudo modprobe -r thunderbolt_net thunderbolt && sudo modprobe thunderbolt
+
+## Uninstall
+
+    sudo pacman -R mbp143-thunderbolt-dkms                # Arch/CachyOS
+    sudo apt remove mbp143-thunderbolt-dkms               # Ubuntu 26.04
+
+The kernel's own driver is reloaded the same way, and both controllers
+stay powered as before.
+
+## Check that it works
+
+    $ cat /sys/module/thunderbolt/parameters/apple_rtd3
+    -1
+    $ journalctl -k -b -o cat | grep -E 'power off when idle|powering the controller'
+    thunderbolt 0000:06:00.0: power off when idle, with 0000:07:00.0
+    thunderbolt 0000:7c:00.0: power off when idle, with 0000:7d:00.0
+    thunderbolt 0000:06:00.0: powering the controller off
+    thunderbolt 0000:7c:00.0: powering the controller off
+
+If the first command says "No such file", the kernel's own driver is
+running: the install did not reload the driver (see "Install"), or DKMS
+could not build the driver for this kernel (see "Kernel updates").
+Without the "power off when idle" lines the machine is not a
+MacBookPro14,3. Each plug into a switched-off controller adds a line
+"powering the controller on", and "powering the controller off" about
+20 s after the unplug.
+
+## Kernel updates
+
+DKMS builds the driver again for every new kernel. The driver differs
+between kernel series (7.0, 7.3, ...), so the package carries one patch
+per series, for 7.0 and 7.3 so far:
+
+- A new kernel of a series the package has (7.3.7 after 7.3.6) gets the
+  driver. On Arch/CachyOS the build checks that the new kernel's
+  Thunderbolt interface (`include/linux/thunderbolt.h`) is still the one
+  the package carries, and refuses the build if not; that kernel then
+  runs with its own driver.
+- A kernel of a new series (7.4) gets no build: DKMS reports the
+  failure, and that kernel runs with its own driver, controllers
+  powered, until a release of this package adds the series.
+
+Nothing else changes in either case.
+
+## What changes on the machine
+
+- `/usr/src/mbp143-thunderbolt-<version>/` holds what DKMS builds from:
+  the patches, the build script, and the mainline kernel's Thunderbolt
+  driver sources for the series the package carries, which the build
+  uses where the distribution has no kernel source package (Arch,
+  CachyOS).
+- DKMS puts the built driver at
+  `/lib/modules/<kernel>/updates/dkms/thunderbolt.ko*`. The kernel's
+  own `kernel/drivers/thunderbolt/thunderbolt.ko*` it moves to
+  `/var/lib/dkms/mbp143-thunderbolt/original_module/<kernel>/<arch>/`
+  and puts back when the package is removed; until then the package
+  manager's check of the kernel package (`pacman -Qkk`, `dpkg
+  --verify`) reports that file as missing. The initramfs is rebuilt
+  with the new driver.
+- `/usr/lib/mbp143-thunderbolt/reloadDriver` reloads the driver after
+  an install, an upgrade or a removal (see "Install"). On Arch and
+  CachyOS two pacman hooks in `/usr/share/libalpm/hooks` run it, after
+  DKMS has built the driver and before DKMS removes it; on Ubuntu the
+  package's own scripts do.
+- Nothing else: no service, no configuration file, no change to the
+  kernel command line.
+
+## The parts
+
+| part | what it does |
+|---|---|
+| `drivers/thunderbolt/apple.c` | the power-off, a new file of the kernel's Thunderbolt driver; the same for every kernel series |
+| `patches/7.3.patch` | the hooks that call it, for kernel 7.3 (mainline 7.3.6, which CachyOS's 7.3.6-1 uses unchanged): `pci.c`, `tb.c`, `tb.h`, `Makefile`; with a description at the top |
+| `patches/7.0.patch` | the same hooks for kernel 7.0 (Ubuntu 26.04's 7.0.0-44): in `nhi.c` instead of `pci.c`, which 7.0 does not have |
+| `dkms.conf`, `packaging/dkms/dkmsPrepare` | the DKMS build: the kernel's own `drivers/thunderbolt`, `apple.c` added, the patch of the kernel's series applied; on Ubuntu from `linux-source`, elsewhere from the copy below. A kernel series without a patch is refused |
+| `packaging/dkms/kernel/7.3.6` | mainline 7.3.6's `drivers/thunderbolt` and `include/linux/thunderbolt.h`, for distributions without a kernel source package; a kernel whose `thunderbolt.h` differs is refused |
+| `packaging/dkms/vendorKernel` | adds such a copy for another kernel version, from kernel.org |
+| `packaging/reloadDriver` | reloads the Thunderbolt driver after the package is installed, upgraded or removed, unless a Thunderbolt device is connected |
+| `packaging/arch/PKGBUILD`, `packaging/arch/*.hook` | the package for Arch and CachyOS; its two pacman hooks run `reloadDriver` |
+| `packaging/debian/buildDeb` | the package for Ubuntu and Kubuntu, built with `dpkg-deb`; it rebuilds the initramfs, which carries the `thunderbolt` driver there |
+
+## How it works
+
+The firmware's switch is in the SSDT `TbtPEG12`, one copy per
+controller, in the branch the firmware runs for macOS (`OSDW`), which
+Linux also gets because it answers `_OSI("Darwin")`. The `_PS3` of the
+controller's PCIe root port cuts both power rails, Thunderbolt and USB,
+when two flags are clear, one for the Thunderbolt part (NHI) and one for
+the USB controller (xHCI); only the `RTPC` method of each sets its flag.
+Condensed from the disassembled table, controller 1 (controller 2 is the
+same with other GPIOs; `acpidump` and `iasl -d` give the whole of it):
+
+```
+Name (RTBT, One)    // Thunderbolt flag, set only by NHI0.RTPC
+Name (RUSB, One)    // USB flag, set only by XHC2.RTPC
+
+NHI0.RTPC (Arg0)  { If (OSDW ()) { If (Arg0 <= One) { RTBT = Arg0 } } }
+XHC2.RTPC (Arg0)  { If (OSDW ()) { If (Arg0 <= One) { RUSB = Arg0 } } }
+
+DSB0.PCDA ()      // _PS3 of the NHI's downstream port
+    If (!RTBT) { <link down>; GNHI = Zero; UGIO () }
+DSB2.PCDA ()      // _PS3 of the xHCI's downstream port
+    If (!RUSB) { <link down>; GXCI = Zero; UGIO () }
+PEG1.PCDA ()      // _PS3 of the root port
+    If (!RTBT && !RUSB) {
+        <link to L2>
+        SGOV (0x01070004, Zero)    // Thunderbolt rail off
+        SGOV (0x01070007, Zero)    // USB rail off
+        GPCI = Zero; UGIO () }
+PEG1.UGIO ()      // a rail stays on while its port or its flag says so
+    Local0 = (GNHI || RTBT)
+    Local1 = (GXCI || RUSB)
+    If (GPCI && !Local0 && !Local1) { Local0 = One; Local1 = One }
+    <rail on where Local0/Local1 is set, off where not>
+```
+
+So each downstream port gives up its rail in its own `_PS3`, and only
+with its flag clear, and only the root port cuts both. The `_PS0`
+methods of the ports (`PCEU`, and `PCED` of the upstream port, the NHI
+and the xHCI) switch the rails on again, top down, and wait for the
+links. macOS calls `RTPC` from its Thunderbolt and its xHCI driver;
+nothing in Linux does.
+
+- **When it switches off.** The host router (the controller as the
+  Thunderbolt driver sees it) gets runtime PM, and routers connected to
+  it do not, so the host router suspends only when nothing is connected.
+  Its runtime suspend stops hot plug handling and nothing else: the link
+  controller's sleep bit (`tb_lc_set_sleep`), which USB4 hosts set,
+  takes an Alpine Ridge down at once, PCIe switch included, and the
+  controller does not come back from that without a reboot. When the NHI
+  and the xHCI are both runtime suspended and no USB device is connected
+  to the xHCI, the driver calls `RTPC 0` on both and takes the NHI's
+  downstream port through D3 again, then the xHCI's: `UGIO` keeps both
+  rails on until the last of them. After 500 ms, as on macOS, the
+  upstream port follows, then the driver suspends the root port itself,
+  whose `_PS3` cuts both rails, and calls `RTPC 1` again at once; the
+  rails stay off, and the root port can no longer cut them on its own
+  later.
+- **The bridges stay in D0 for the cut.** Linux's PCI core puts a port
+  into D3hot before its `_PS3`; macOS evaluates `_PS3` with the port in
+  D0 and leaves the port's own power state alone (IOPCIFamily,
+  `IOPCIDevice::setPCIPowerState`). In Linux's order a switch-on within
+  about 2.5 s of the cut leaves the NHI unusable: its configuration is
+  wiped after the PCI core has restored it, and only powering the
+  machine off clears that. So the four ports of the chain (the root
+  port, the upstream port, the NHI's and the xHCI's downstream ports)
+  get a PM domain whose runtime suspend saves their config space and
+  evaluates `_PS3` without the D3hot write. Their resume is the PCI
+  core's own. In this order the controller can be switched on again at
+  once.
+- **The devices below it are marked D3cold** before the cut. Otherwise
+  the PCI core takes them for D3hot and reads their config space
+  directly, and a read of a controller without power resets the machine.
+  Marked D3cold, a read resumes the chain first.
+- **A switch-on without the NHI.** The upstream port's `_PS0` switches
+  the controller on whatever `RTPC` says, so a config space read below
+  it brings the power back. When the upstream port suspends again after
+  that, the driver cuts the power once more: with `RTPC 1` the root
+  port's own `_PS3` does not.
+- **When it switches on.** The controller cannot report a plug while it
+  is off, and the xHCI's PME does not reach the CPU on this machine. The
+  firmware's hot plug GPE (`_L55`, `_L56`) does fire on every plug and
+  unplug and sends `Notify(NHI0, 0)`. The driver's handler calls `RTPC
+  1`, resumes the NHI, which switches the chain on through the `_PS0`
+  methods, and holds the xHCI resumed for `apple_hold_ms` so that a USB
+  device has time to connect. The same hold makes a USB 3 device seen
+  that is plugged in while the controller is on but its xHCI is
+  suspended.
+- **Its own notifies.** Cutting the rails fires the same GPE. The
+  handler ignores notifies while the switch-off runs and for 1 s after
+  it; without that, the controller switched back on 40 ms after every
+  switch-off.
+- **pciehp and acpiphp.** The NHI and the xHCI are marked
+  `pci_ignore_hotplug()`, so the links going down are not taken for an
+  unplug.
+- **System sleep, power off.** A sleep notifier switches the controller
+  on and holds it before suspend, hibernation and restore; removing the
+  driver (also at power off) switches it on. The firmware resets the
+  machine at `_PTS` when it finds a controller off.
+
+Earlier work: Lukas Wunner's series "Runtime PM for Thunderbolt on Macs"
+(2017) switched off the Thunderbolt 1 and 2 controllers of older Macs
+(Light Ridge to Falcon Ridge) through their firmware's `XRPE` and `TRPE`
+and a wake GPE. Its PCI patches are in the kernel, its power-off part is
+not, and it does not cover Alpine Ridge, whose firmware has `RTPC`
+instead.
+
+## The parameters
+
+In `/sys/module/thunderbolt/parameters/`, set at boot with
+`thunderbolt.<parameter>=<value>` on the kernel command line:
+
+| parameter | default | what |
+|---|---|---|
+| `apple_rtd3` | `-1` | switch off idle Alpine Ridge controllers: `-1` on the MacBookPro14,3 only, `1` on every Mac whose firmware has `RTPC`, `0` never; read when the driver loads |
+| `apple_hold_ms` | `5000` | how long the xHCI is held resumed after a plug, in ms; writable |
+
+## Other Macs
+
+`thunderbolt.apple_rtd3=1` on the kernel command line switches the
+driver on for every Mac with an Alpine Ridge controller whose firmware
+has `RTPC`. It has not been tried on any. On the MacBookPro14,3 the
+faults on the way to this driver were a controller dead until the
+machine was powered off and a machine reset; another firmware may differ
+in what the driver relies on. Watch the kernel log as under "Check that
+it works", plug a USB device into each side while it is switched off,
+and report what you saw in an issue at
+https://github.com/dnlbtz/mbp143-thunderbolt/issues, with the model,
+the kernel version and the kernel's Thunderbolt lines.
+
+## Open
+
+- **A Thunderbolt device, a monitor.** Untried. A monitor in DisplayPort
+  mode on a switched-off controller is the case most likely to need
+  more.
+- **A plug in the 1 s after a switch-off** is ignored, together with the
+  controller's own notifies: unplug and plug again.
+- **What would not go upstream as it is.** Three things. The four PCIe
+  ports of a controller get a PM domain of the driver's own while they
+  are already bound to the PCIe port driver. The PCI core's record of a
+  device's power state is set directly in two places. And the
+  Thunderbolt driver also handles the controller's USB controller
+  (xHCI), a device that belongs to the xHCI driver, `xhci-pci`. It does
+  so only through interfaces any driver may use on another driver's
+  device: it looks through the xHCI's child devices to see whether a USB
+  device is connected, waits until the xHCI's own driver has suspended
+  it, calls the xHCI's ACPI method `RTPC` itself, and after a plug holds
+  the xHCI resumed with a runtime PM reference. So the package needs no
+  change to `xhci-pci`, which matters because many kernels, CachyOS's
+  among them, build `xhci-pci` into the kernel, where a package cannot
+  replace it. Upstream, `xhci-pci` would call `RTPC` in its own runtime
+  suspend and resume, as macOS's xHCI driver does.
+
+## Troubleshooting
+
+### A USB device plugged into a switched-off controller does not come up
+
+Unplug it and plug it in again. A plug within 1 s after the controller
+switched off is not seen (see "Open").
+
+### Hibernation hangs or is aborted
+
+Some setups for this machine remove the Thunderbolt controllers from PCI
+in a hook before hibernation. That does not go with this driver: the
+removal and a switch-on deadlocked in `acpiphp`. Remove that part of the
+hook; with this driver hibernation works without it.
+
+### Switch it off
+
+Add `thunderbolt.apple_rtd3=0` to the kernel command line and restart
+the machine. The driver then behaves like the kernel's own.
+
+## Report a result
+
+A report from any Mac with Alpine Ridge helps, the MacBookPro14,3
+included, whether it worked or not. Open an issue at
+https://github.com/dnlbtz/mbp143-thunderbolt/issues with:
+
+    cat /sys/class/dmi/id/product_name
+    uname -r
+    journalctl -k -b | grep -e thunderbolt -e xhci_hcd
+
+and what you plugged in, into which side, and what happened.
+
+## Build from source
+
+The Arch package, in `packaging/arch` (needs `git`):
+
+    makepkg -f
+
+The Ubuntu package (needs `dpkg-deb` and `git`):
+
+    packaging/debian/buildDeb
+
+For a new kernel series, the hooks for that series go into
+`patches/<x.y>.patch`; `apple.c` stays as it is. On distributions
+without a kernel source package the series' files are added with
+`packaging/dkms/vendorKernel <x.y.z>`, which also checks that the patch
+applies.
+
+## Licence
+
+GPL-2.0, see `LICENSE`, like the kernel driver it changes. The files
+under `packaging/dkms/kernel/` are the Linux kernel's, unmodified.

@@ -1,0 +1,73 @@
+#!/bin/bash
+# dkmsPrepare <kernelver> -- DKMS PRE_BUILD: put the kernel's own
+# drivers/thunderbolt into src/drivers/thunderbolt, add
+# drivers/thunderbolt/apple.c and apply the patch for the kernel's series
+# (patches/<x.y>.patch, the hooks that call it), with no network.
+#
+# Where the kernel's files come from:
+# - Ubuntu and its derivatives: the distribution's linux-source package
+#   (/usr/src/linux-source-<x.y.z>/linux-source-<x.y.z>.tar.bz2), because
+#   Ubuntu's kernels carry changes to the driver under their own version
+#   numbers.
+# - everything else: the mainline files kept in packaging/dkms/kernel/<x.y.z>
+#   (vendorKernel), the newest set of the kernel's series that is not newer
+#   than the kernel. A kernel whose include/linux/thunderbolt.h differs from
+#   the set's is refused: thunderbolt_net and other modules use the driver
+#   through that header.
+#
+# Refuses a kernel series without a patch: the driver changes between series.
+
+set -eu
+kver=${1:?usage: dkmsPrepare <kernelver>}
+cd "$(dirname "$0")/../.."
+vendored=packaging/dkms/kernel
+
+# 7.3.6-1-cachyos -> 7.3.6, 7.0.0-44-generic -> 7.0.0, 7.4-rc1 -> 7.4.0
+ver=$(echo "$kver" | sed -E 's/^([0-9]+\.[0-9]+)(\.[0-9]+)?.*/\1\2/')
+case $ver in *.*.*) ;; *) ver=$ver.0 ;; esac
+series=${ver%.*}
+patchfile=patches/$series.patch
+if [ ! -f "$patchfile" ]; then
+  echo "dkmsPrepare: no patch for kernel $series (have: $(ls patches | tr '\n' ' '))" >&2
+  exit 1
+fi
+
+isUbuntu() {
+  [ -r /etc/os-release ] || return 1
+  . /etc/os-release
+  [ "${ID:-}" = ubuntu ] || case " ${ID_LIKE:-} " in *" ubuntu "*) true ;; *) false ;; esac
+}
+
+rm -rf src
+mkdir -p src/drivers
+
+if isUbuntu; then
+  tarball=/usr/src/linux-source-$ver/linux-source-$ver.tar.bz2
+  [ -f "$tarball" ] || tarball=/usr/src/linux-source-$ver.tar.bz2
+  if [ ! -f "$tarball" ]; then
+    echo "dkmsPrepare: Ubuntu kernel $kver needs its source: sudo apt install linux-source-$ver" >&2
+    exit 1
+  fi
+  tar -xjf "$tarball" -C src --strip-components=1 "linux-source-$ver/drivers/thunderbolt"
+  from=$tarball
+else
+  pick=
+  for d in $(ls "$vendored" | grep -E "^${series/./\\.}\.[0-9]+$" | sort -V); do
+    [ "$(printf '%s\n%s\n' "$d" "$ver" | sort -V | head -1)" = "$d" ] && pick=$d
+  done
+  if [ -z "$pick" ]; then
+    echo "dkmsPrepare: no kept kernel files for $ver (have: $(ls $vendored | tr '\n' ' '))" >&2
+    exit 1
+  fi
+  own=/lib/modules/$kver/build/include/linux/thunderbolt.h
+  if ! cmp -s "$vendored/$pick/include/linux/thunderbolt.h" "$own"; then
+    echo "dkmsPrepare: $own differs from the one of $pick, so the kept files may not fit kernel $kver" >&2
+    exit 1
+  fi
+  cp -r "$vendored/$pick/drivers/thunderbolt" src/drivers/
+  from=$vendored/$pick
+fi
+
+cp drivers/thunderbolt/apple.c src/drivers/thunderbolt/
+(cd src && patch -s -p1 < "../$patchfile")
+echo "dkmsPrepare: src/drivers/thunderbolt ready for $kver from $from and $patchfile"

@@ -1,0 +1,91 @@
+#!/bin/bash
+# buildDeb -- build mbp143-thunderbolt-dkms_<version>_all.deb for Ubuntu and
+# its derivatives (Kubuntu 26.04 and later) from the tree this file sits in,
+# with plain dpkg-deb: no debhelper, no network.
+#
+#   packaging/debian/buildDeb [outdir]       (default: packaging/debian)
+#
+# Install on the MacBook Pro:  sudo apt install ./mbp143-thunderbolt-dkms_*.deb
+# A newer .deb installs over an older one the same way. postinst and prerm
+# reload the driver (packaging/reloadDriver), so no restart is needed.
+#
+# The DKMS version is the package version, so an update removes the old build
+# and builds the new one for every installed kernel. On Ubuntu, dkmsPrepare
+# takes the kernel's drivers/thunderbolt from linux-source (Depends below),
+# not from packaging/dkms/kernel/<x.y.z>: Ubuntu's files differ from mainline.
+# Ubuntu's initramfs carries the thunderbolt module, so the scripts rebuild it
+# after DKMS has installed or removed the module.
+
+set -eu
+cd "$(dirname "$0")/../.."
+out=$(realpath "${1:-packaging/debian}")
+
+ver=1.0.0    # the same as pkgver in packaging/arch/PKGBUILD
+name=mbp143-thunderbolt
+pkg=mbp143-thunderbolt-dkms
+
+root=$(mktemp -d); trap 'rm -rf "$root"' EXIT
+src=$root/usr/src/$name-$ver
+sed "s/^PACKAGE_VERSION=.*/PACKAGE_VERSION=\"$ver\"/" dkms.conf | install -Dm644 /dev/stdin "$src/dkms.conf"
+install -Dm755 -t "$src/packaging/dkms" packaging/dkms/dkmsPrepare
+install -Dm644 -t "$src/drivers/thunderbolt" drivers/thunderbolt/apple.c
+install -Dm644 -t "$src/patches" patches/*.patch
+install -Dm644 LICENSE "$src/LICENSE"
+install -Dm755 packaging/reloadDriver "$root/usr/lib/mbp143-thunderbolt/reloadDriver"
+find packaging/dkms/kernel -type f -exec install -Dm644 {} "$src/{}" \;
+
+mkdir -p "$root/DEBIAN"
+cat > "$root/DEBIAN/control" <<CTRL
+Package: $pkg
+Version: $ver
+Architecture: all
+Maintainer: Daniel Betz <dnlbtz@gmail.com>
+Depends: dkms, patch, bzip2, linux-headers-generic | linux-headers, linux-source
+Section: kernel
+Priority: optional
+Homepage: https://github.com/dnlbtz/mbp143-thunderbolt
+Description: Thunderbolt power-off for the MacBookPro14,3 (DKMS)
+ The kernel's thunderbolt driver with one addition: on the MacBook Pro 2017
+ 15" (MacBookPro14,3) it lets the firmware power off each of the two
+ Thunderbolt 3 controllers while nothing is plugged into its USB-C ports,
+ about 1.5 W per controller, and powers it on again when something is
+ plugged in. Built by DKMS for every installed kernel, from the
+ distribution's own kernel source (linux-source).
+CTRL
+
+cat > "$root/DEBIAN/postinst" <<POST
+#!/bin/sh
+set -e
+[ "\$1" = configure ] || exit 0
+dkms add -m $name -v $ver >/dev/null 2>&1 || true
+for k in /lib/modules/*; do
+  k=\${k##*/}
+  [ -e /lib/modules/\$k/build ] || continue
+  if dkms install -m $name -v $ver -k \$k; then
+    update-initramfs -u -k \$k || true
+  else
+    echo "$pkg: build for \$k failed, see /var/lib/dkms/$name/$ver/build/make.log" >&2
+  fi
+done
+/usr/lib/mbp143-thunderbolt/reloadDriver
+POST
+
+cat > "$root/DEBIAN/prerm" <<PRE
+#!/bin/sh
+set -e
+dkms remove -m $name -v $ver --all >/dev/null 2>&1 || true
+[ "\$1" = remove ] || exit 0
+/usr/lib/mbp143-thunderbolt/reloadDriver
+PRE
+
+cat > "$root/DEBIAN/postrm" <<POSTRM
+#!/bin/sh
+set -e
+[ "\$1" = remove ] || exit 0
+update-initramfs -u -k all || true
+POSTRM
+chmod 755 "$root/DEBIAN/postinst" "$root/DEBIAN/prerm" "$root/DEBIAN/postrm"
+
+deb=$out/${pkg}_${ver}_all.deb
+dpkg-deb --root-owner-group -Zxz --build "$root" "$deb" >/dev/null
+echo "$deb"

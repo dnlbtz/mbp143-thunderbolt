@@ -1,0 +1,5 @@
+src/
+packaging/debian/*.deb
+packaging/arch/*.pkg.tar.zst
+packaging/arch/pkg/
+packaging/arch/src/
