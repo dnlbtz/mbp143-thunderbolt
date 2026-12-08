@@ -14,13 +14,16 @@
 # takes the kernel's drivers/thunderbolt from linux-source (Depends below),
 # not from packaging/dkms/kernel/<x.y.z>: Ubuntu's files differ from mainline.
 # Ubuntu's initramfs carries the thunderbolt module, so the scripts rebuild it
-# after DKMS has installed or removed the module.
+# after DKMS has installed or removed the module. postinst asks
+# `dkmsPrepare --check` before it calls DKMS for a kernel: a kernel the
+# driver does not fit (an older one than linux-source, a series without a
+# patch) is skipped with one line and keeps its own driver.
 
 set -eu
 cd "$(dirname "$0")/../.."
 out=$(realpath "${1:-packaging/debian}")
 
-ver=1.0.0    # the same as pkgver in packaging/arch/PKGBUILD
+ver=1.0.1    # the same as pkgver in packaging/arch/PKGBUILD
 name=mbp143-thunderbolt
 pkg=mbp143-thunderbolt-dkms
 
@@ -61,6 +64,7 @@ dkms add -m $name -v $ver >/dev/null 2>&1 || true
 for k in /lib/modules/*; do
   k=\${k##*/}
   [ -e /lib/modules/\$k/build ] || continue
+  /usr/src/$name-$ver/packaging/dkms/dkmsPrepare --check \$k || continue
   if dkms install -m $name -v $ver -k \$k; then
     update-initramfs -u -k \$k || true
   else

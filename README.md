@@ -72,8 +72,10 @@ Tested with: the Arch package on two MacBookPro14,3 under CachyOS
 controllers, 21 of them 0 to 2 s after a switch-off; a USB 3 stick and a
 USB Ethernet adapter plugged into each side while it was off; the driver
 loaded a second time; hibernation with both controllers off. The Ubuntu
-package's build, install and removal on Ubuntu 26.04 (kernel 7.0.0-44).
-Not yet run on a MacBookPro14,3 with Ubuntu.
+package on a MacBookPro14,3 under Kubuntu 26.04 (kernel 7.0.0-43): both
+controllers taken, one switched off 34 s after the install, the other
+kept on by a USB-C hub plugged into its side. Its build, install and
+removal on Ubuntu 26.04 with kernels 7.0.0-30, 7.0.0-43 and 7.0.0-44.
 
 ## Install
 
@@ -131,11 +133,22 @@ per series, for 7.0 and 7.3 so far:
   Thunderbolt interface (`include/linux/thunderbolt.h`) is still the one
   the package carries, and refuses the build if not; that kernel then
   runs with its own driver.
-- A kernel of a new series (7.4) gets no build: DKMS reports the
-  failure, and that kernel runs with its own driver, controllers
-  powered, until a release of this package adds the series.
+- On Ubuntu the driver is built from `linux-source`, which apt keeps at
+  the newest kernel of a version: one source for all 7.0.0 kernels. An
+  older kernel that is still installed and whose Thunderbolt interface
+  differs from it (7.0.0-30) gets no build; the install says so in one
+  line, and that kernel runs with its own driver:
 
-Nothing else changes in either case.
+      mbp143-thunderbolt-dkms: kernel 7.0.0-30-generic keeps its own
+      Thunderbolt driver: its include/linux/thunderbolt.h differs from
+      the one of linux-source-7.0.0 7.0.0-43.43, whose driver would not
+      fit it
+
+- A kernel of a new series (7.4) gets no build, with a line of the
+  same kind, and runs with its own driver, controllers powered, until a
+  release of this package adds the series.
+
+Nothing else changes in any of these cases.
 
 ## What changes on the machine
 
@@ -167,7 +180,7 @@ Nothing else changes in either case.
 | `drivers/thunderbolt/apple.c` | the power-off, a new file of the kernel's Thunderbolt driver; the same for every kernel series |
 | `patches/7.3.patch` | the hooks that call it, for kernel 7.3 (mainline 7.3.6, which CachyOS's 7.3.6-1 uses unchanged): `pci.c`, `tb.c`, `tb.h`, `Makefile`; with a description at the top |
 | `patches/7.0.patch` | the same hooks for kernel 7.0 (Ubuntu 26.04's 7.0.0-44): in `nhi.c` instead of `pci.c`, which 7.0 does not have |
-| `dkms.conf`, `packaging/dkms/dkmsPrepare` | the DKMS build: the kernel's own `drivers/thunderbolt`, `apple.c` added, the patch of the kernel's series applied; on Ubuntu from `linux-source`, elsewhere from the copy below. A kernel series without a patch is refused |
+| `dkms.conf`, `packaging/dkms/dkmsPrepare` | the DKMS build: the kernel's own `drivers/thunderbolt`, `apple.c` added, the patch of the kernel's series applied; on Ubuntu from `linux-source`, elsewhere from the copy below. A kernel it does not fit (a series without a patch, another `thunderbolt.h`) is skipped with one line and keeps its own driver |
 | `packaging/dkms/kernel/7.3.6` | mainline 7.3.6's `drivers/thunderbolt` and `include/linux/thunderbolt.h`, for distributions without a kernel source package; a kernel whose `thunderbolt.h` differs is refused |
 | `packaging/dkms/vendorKernel` | adds such a copy for another kernel version, from kernel.org |
 | `packaging/reloadDriver` | reloads the Thunderbolt driver after the package is installed, upgraded or removed, unless a Thunderbolt device is connected |
