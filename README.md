@@ -13,7 +13,7 @@ while nothing is plugged into its ports, and the machine's firmware can
 do that for Linux too, but the kernel never asks it to.
 
 This package replaces the kernel's `thunderbolt` driver with the same
-driver plus that one addition:
+driver plus these additions:
 
 - It switches a controller off about 20 s after the last device has been
   unplugged from its two ports, and on again when something is plugged
@@ -31,7 +31,14 @@ driver plus that one addition:
   this driver the stick, plugged four times into a switched-off
   controller, was up about 1.5 s after each plug: the driver wakes the
   USB controller on every plug.
-- It does this on the MacBookPro14,3 only. On any other computer the
+- Both controllers come back after a suspend to RAM (S3). With the
+  kernel's own driver both are gone after the resume, also with nothing
+  plugged in, and resuming takes about 100 s longer. Tested on one
+  MacBookPro14,3 with kernel 7.3.7: four suspends, with nothing plugged
+  in and with a USB 3 stick on either side, both controllers and the
+  stick back each time. Other parts of this machine still need work
+  for S3 (see "Open").
+- It does all this on the MacBookPro14,3 only. On any other computer the
   driver behaves like the kernel's own.
 
 Wi-Fi and sound on the same machine:
@@ -71,7 +78,8 @@ Tested with: the Arch package on two MacBookPro14,3 under CachyOS
 (kernel 7.3.6), in daily use since 2026-12-01. Switch-ons of both
 controllers, 21 of them 0 to 2 s after a switch-off; a USB 3 stick and a
 USB Ethernet adapter plugged into each side while it was off; the driver
-loaded a second time; hibernation with both controllers off. The Ubuntu
+loaded a second time; hibernation with both controllers off; with
+kernel 7.3.7, suspend to RAM as above. The Ubuntu
 package on a MacBookPro14,3 under Kubuntu 26.04 (kernel 7.0.0-43): both
 controllers taken, one switched off 34 s after the install, the other
 kept on by a USB-C hub plugged into its side. Its build, install and
@@ -177,7 +185,7 @@ Nothing else changes in any of these cases.
 
 | part | what it does |
 |---|---|
-| `drivers/thunderbolt/apple.c` | the power-off, a new file of the kernel's Thunderbolt driver; the same for every kernel series |
+| `drivers/thunderbolt/apple.c` | the power-off and the suspend to RAM, a new file of the kernel's Thunderbolt driver; the same for every kernel series |
 | `patches/7.3.patch` | the hooks that call it, for kernel 7.3 (mainline 7.3.6, which CachyOS's 7.3.6-1 uses unchanged): `pci.c`, `tb.c`, `tb.h`, `Makefile`; with a description at the top |
 | `patches/7.0.patch` | the same hooks for kernel 7.0 (Ubuntu 26.04's 7.0.0-44): in `nhi.c` instead of `pci.c`, which 7.0 does not have |
 | `dkms.conf`, `packaging/dkms/dkmsPrepare` | the DKMS build: the kernel's own `drivers/thunderbolt`, `apple.c` added, the patch of the kernel's series applied; on Ubuntu from `linux-source`, elsewhere from the copy below. A kernel it does not fit (a series without a patch, another `thunderbolt.h`) is skipped with one line and keeps its own driver |
@@ -285,6 +293,18 @@ nothing in Linux does.
   on and holds it before suspend, hibernation and restore; removing the
   driver (also at power off) switches it on. The firmware resets the
   machine at `_PTS` when it finds a controller off.
+- **Suspend to RAM.** The NHI's suspend puts the link controllers to
+  sleep, and the controller drops off the bus with its PCIe switch
+  before the PCI core saves the switch ports' config space. Saved then
+  it would read all ones, and after the resume the ports would have bus
+  numbers `ff` and lose the devices below them. So the switch ports save
+  it a step earlier, in their `suspend_late`. And before the host
+  router sleeps, the driver clears bit 26 of the plug events register
+  `CS_20` and calls the firmware's `SXFP(0)` under the NHI, from
+  Francisco Beltrán Millalén's patch "thunderbolt: Call SXFP() on Apple
+  systems with Alpine Ridge when suspending" (v3): without it, he
+  found, the controller's link stays down after the resume when a
+  device is connected.
 
 Earlier work: Lukas Wunner's series "Runtime PM for Thunderbolt on Macs"
 (2017) switched off the Thunderbolt 1 and 2 controllers of older Macs
@@ -318,6 +338,9 @@ the kernel version and the kernel's Thunderbolt lines.
 
 ## Open
 
+- **Suspend to RAM** was tried on AC only and only with USB devices.
+  The rest of the machine is not this driver's part: after S3 the
+  Touch Bar stays dark.
 - **A Thunderbolt device, a monitor.** Untried. A monitor in DisplayPort
   mode on a switched-off controller is the case most likely to need
   more.

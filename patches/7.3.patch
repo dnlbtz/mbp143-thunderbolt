@@ -36,11 +36,26 @@ RTPC, 0 never):
   device can connect.
 - Power the controller up before system sleep and on removal: the
   firmware resets the machine at _PTS when it finds one off.
+- Keep both controllers over a suspend to RAM. The NHI's noirq
+  suspend puts the link controllers to sleep, and the controller drops
+  off the bus before the PCI core saves the config space of its PCIe
+  switch ports: saved then it reads all ones, and after the resume the
+  ports have bus numbers ff and the devices below them are gone, also
+  with nothing connected. So the ports save their config space in
+  their suspend_late. And before the host router sleeps, while the
+  control channel still runs, clear bit 26 of the plug events register
+  CS_20 and call SXFP(0) under the NHI, from Francisco Beltran
+  Millalen's patch "thunderbolt: Call SXFP() on Apple systems with
+  Alpine Ridge when suspending" (v3): without it, he found, the
+  upstream link stays down after the resume when a device is
+  connected.
 
 On a MacBookPro14,3 with 7.3.6, idle, the SMC's DC-in power drops by
 1.52 W with the left controller off and 1.60 W with the right one; a
 USB 3 device plugged into a controller that is off is up at 5 Gb/s
-about 1.5 s later.
+about 1.5 s later. With 7.3.7, four suspends to RAM, with nothing
+connected and with a USB 3 stick on either side, brought both
+controllers and the stick back.
 
 Not in a form for mainline: the PM domain is set on PCIe port devices
 that are already bound, the PCI core's current_state is written
@@ -52,9 +67,9 @@ beside it, the same for every kernel series.
 ---
  drivers/thunderbolt/Makefile |  2 +-
  drivers/thunderbolt/pci.c    | 34 +++++++++++++++++++++++++++++++++-
- drivers/thunderbolt/tb.c     | 28 ++++++++++++++++++++++++----
- drivers/thunderbolt/tb.h     | 18 ++++++++++++++++++
- 4 files changed, 76 insertions(+), 6 deletions(-)
+ drivers/thunderbolt/tb.c     | 30 ++++++++++++++++++++++++++----
+ drivers/thunderbolt/tb.h     | 20 ++++++++++++++++++++
+ 4 files changed, 80 insertions(+), 6 deletions(-)
 
 diff --git a/drivers/thunderbolt/Makefile b/drivers/thunderbolt/Makefile
 index beb054c..a3f0efc 100644
@@ -130,7 +145,7 @@ index 8462ccb..6485e15 100644
  	pm_runtime_forbid(&pdev->dev);
  
 diff --git a/drivers/thunderbolt/tb.c b/drivers/thunderbolt/tb.c
-index 4e5d057..ba66bb4 100644
+index 4e5d057..56106d4 100644
 --- a/drivers/thunderbolt/tb.c
 +++ b/drivers/thunderbolt/tb.c
 @@ -1370,9 +1370,10 @@ static void tb_scan_port(struct tb_port *port)
@@ -161,7 +176,16 @@ index 4e5d057..ba66bb4 100644
  
  	ret = tb_switch_configure(tb->root_switch);
  	if (ret) {
-@@ -3266,6 +3271,21 @@ static int tb_runtime_suspend(struct tb *tb)
+@@ -3111,6 +3116,8 @@ static int tb_suspend_noirq(struct tb *tb)
+ 	struct tb_cm *tcm = tb_priv(tb);
+ 
+ 	tb_dbg(tb, "suspending...\n");
++	/* While the control channel still runs */
++	tb_apple_suspend_noirq(tb);
+ 	tb_disconnect_and_release_dp(tb);
+ 	tb_switch_exit_redrive(tb->root_switch);
+ 	tb_switch_suspend(tb->root_switch, false);
+@@ -3266,6 +3273,21 @@ static int tb_runtime_suspend(struct tb *tb)
  	struct tb_cm *tcm = tb_priv(tb);
  
  	mutex_lock(&tb->lock);
@@ -184,10 +208,10 @@ index 4e5d057..ba66bb4 100644
  	 * The below call only releases DP resources to allow exiting and
  	 * re-entering redrive mode.
 diff --git a/drivers/thunderbolt/tb.h b/drivers/thunderbolt/tb.h
-index 4373336..5260ab3 100644
+index 4373336..45aea20 100644
 --- a/drivers/thunderbolt/tb.h
 +++ b/drivers/thunderbolt/tb.h
-@@ -1521,6 +1521,14 @@ int tb_acpi_init(void);
+@@ -1521,6 +1521,15 @@ int tb_acpi_init(void);
  void tb_acpi_exit(void);
  int tb_acpi_power_on_retimers(struct tb_port *port);
  int tb_acpi_power_off_retimers(struct tb_port *port);
@@ -199,10 +223,11 @@ index 4373336..5260ab3 100644
 +bool tb_apple_usb_busy(struct tb_nhi *nhi);
 +int tb_apple_runtime_suspend(struct tb_nhi *nhi);
 +int tb_apple_runtime_resume(struct tb_nhi *nhi);
++void tb_apple_suspend_noirq(struct tb *tb);
  #else
  static inline bool tb_acpi_add_links(struct tb_nhi *nhi) { return false; }
  
-@@ -1534,6 +1542,16 @@ static inline int tb_acpi_init(void) { return 0; }
+@@ -1534,6 +1543,17 @@ static inline int tb_acpi_init(void) { return 0; }
  static inline void tb_acpi_exit(void) { }
  static inline int tb_acpi_power_on_retimers(struct tb_port *port) { return 0; }
  static inline int tb_acpi_power_off_retimers(struct tb_port *port) { return 0; }
@@ -216,6 +241,7 @@ index 4373336..5260ab3 100644
 +static inline void tb_apple_remove(struct tb_nhi *nhi) { }
 +static inline bool tb_apple_rtd3(struct tb_nhi *nhi) { return false; }
 +static inline bool tb_apple_usb_busy(struct tb_nhi *nhi) { return false; }
++static inline void tb_apple_suspend_noirq(struct tb *tb) { }
  #endif
  
  #ifdef CONFIG_DEBUG_FS

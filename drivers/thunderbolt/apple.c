@@ -46,7 +46,10 @@
  *
  * Before system sleep, hibernation and power off the controller is
  * powered up again: the firmware resets the machine at _PTS when it finds
- * the controller off.
+ * the controller off. Suspend to RAM needs two things more: SXFP(0)
+ * before the host router sleeps, and the config space of the
+ * controller's PCIe switch saved before the controller drops off the
+ * bus (tb_apple_suspend_noirq(), apple_bridge_suspend_late()).
  */
 
 #include <linux/acpi.h>
@@ -413,6 +416,30 @@ static int apple_bridge_runtime_suspend(struct device *dev)
 	return 0;
 }
 
+/*
+ * Suspend to RAM: the NHI's noirq suspend puts the link controllers to
+ * sleep, and the controller drops off the bus with its PCIe switch,
+ * before the PCI core saves the config space of the switch's ports in
+ * their own noirq suspend. Saved then it reads all ones, and restored
+ * on resume it gives them bus numbers ff and the devices below are
+ * lost. Save it here, while the controller answers; the PCI core then
+ * keeps it and leaves the port in D0. Not the root port, which keeps
+ * its power.
+ */
+static int apple_bridge_suspend_late(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	int ret;
+
+	ret = pci_bus_type.pm->suspend_late(dev);
+	if (ret || !pm_suspend_via_firmware() ||
+	    pci_pcie_type(pdev) == PCI_EXP_TYPE_ROOT_PORT)
+		return ret;
+	pci_save_state(pdev);
+	pci_dbg(pdev, "config space saved before the controller sleeps\n");
+	return 0;
+}
+
 static void apple_bridges_domain(struct tb_apple *ap, bool on)
 {
 	struct pci_dev *br[4] = {
@@ -429,6 +456,8 @@ static void apple_bridges_domain(struct tb_apple *ap, bool on)
 			apple_bridge_runtime_suspend;
 		apple_bridge_pm_domain.ops.runtime_resume =
 			apple_bridge_runtime_resume;
+		apple_bridge_pm_domain.ops.suspend_late =
+			apple_bridge_suspend_late;
 	}
 	for (i = 0; i < 4; i++) {
 		if (!br[i])
@@ -544,6 +573,67 @@ int tb_apple_runtime_resume(struct tb_nhi *nhi)
 		apple_power_on_locked(ap);
 	}
 	return 0;
+}
+
+/* Set by the firmware on a resume of the NHI (CTBT) */
+#define APPLE_PLUG_EVENTS_CS_20		0x14
+#define APPLE_PLUG_EVENTS_CS_20_BIT26	BIT(26)
+
+/**
+ * tb_apple_suspend_noirq() - Prepare the controller for suspend to RAM
+ * @tb: the domain, with tb->lock held, before the host router suspends
+ *
+ * Without this the controller's upstream link does not come up again
+ * after the resume when a device is connected. SXFP(0) under the NHI
+ * ("Sx force power") drives both of the controller's power GPIOs low,
+ * so that the controller keeps power in S3 only for what is connected.
+ * If bit 26 of the plug events register CS_20 is set then, the
+ * controller turns off and does not come back, so the bit is cleared
+ * first, through the control channel, which is why this runs before
+ * the domain suspends and not from the NHI's suspend_noirq. After
+ * Francisco Beltrán Millalén's patch "thunderbolt: Call SXFP() on Apple
+ * systems with Alpine Ridge when suspending" (v3, 2026-10-21).
+ */
+void tb_apple_suspend_noirq(struct tb *tb)
+{
+	struct tb_apple *ap = apple_find(tb->nhi);
+	struct tb_switch *sw = tb->root_switch;
+	unsigned int offset;
+	acpi_handle handle;
+	acpi_status status;
+	u32 val;
+	int ret;
+
+	/* Suspend to RAM only, not to idle and not hibernation */
+	if (!ap || !pm_suspend_in_progress() || !pm_suspend_via_firmware())
+		return;
+	handle = ACPI_HANDLE(&ap->nhi_pdev->dev);
+	if (!acpi_has_method(handle, "SXFP"))
+		return;
+
+	offset = sw->cap_plug_events + APPLE_PLUG_EVENTS_CS_20;
+	ret = tb_sw_read(sw, &val, TB_CFG_SWITCH, offset, 1);
+	if (ret) {
+		tb_sw_warn(sw, "CS_20 not readable (%d), no SXFP\n", ret);
+		return;
+	}
+	tb_sw_dbg(sw, "CS_20 %#010x before SXFP\n", val);
+	if (val & APPLE_PLUG_EVENTS_CS_20_BIT26) {
+		val &= ~APPLE_PLUG_EVENTS_CS_20_BIT26;
+		ret = tb_sw_write(sw, &val, TB_CFG_SWITCH, offset, 1);
+		if (ret) {
+			tb_sw_warn(sw, "CS_20 bit 26 not cleared (%d), no SXFP\n",
+				   ret);
+			return;
+		}
+	}
+
+	status = acpi_execute_simple_method(handle, "SXFP", 0);
+	if (ACPI_FAILURE(status))
+		tb_sw_warn(sw, "SXFP(0) failed: %s\n",
+			   acpi_format_exception(status));
+	else
+		tb_sw_dbg(sw, "SXFP(0) called\n");
 }
 
 static int apple_pm_notify(struct notifier_block *nb, unsigned long action,
