@@ -63,6 +63,7 @@
 #include <linux/platform_data/x86/apple.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/sched/signal.h>
 #include <linux/suspend.h>
 #include <linux/workqueue.h>
 
@@ -78,6 +79,11 @@ static unsigned int apple_hold_ms = 5000;
 module_param(apple_hold_ms, uint, 0644);
 MODULE_PARM_DESC(apple_hold_ms,
 		 "keep the xHCI resumed this long after a plug notify (ms, default: 5000)");
+
+static unsigned int apple_ts3plus_ms = 500;
+module_param(apple_ts3plus_ms, uint, 0644);
+MODULE_PARM_DESC(apple_ts3plus_ms,
+		 "approve a CalDigit TS3 Plus no sooner than this after it appeared, so that its card reader works (ms, 0: at once, default: 500)");
 
 #define APPLE_OFF_DELAY_MS	1000
 #define APPLE_QUIET_MS		1000
@@ -686,6 +692,47 @@ int tb_apple_runtime_resume(struct tb_nhi *nhi)
 		apple_power_on_locked(ap);
 	}
 	return 0;
+}
+
+/**
+ * tb_apple_quirk_ts3plus() - Let the CalDigit TS3 Plus start its USB first
+ * @sw: the dock, just found
+ *
+ * The approval creates the PCIe tunnel, which starts the dock's USB
+ * controllers. Started 0.41 to 0.47 s after the moment the dock appears
+ * on a controller that is on, the USB 3 link between one of them and the
+ * dock's card reader does not come up until the dock is plugged in again
+ * (5 of 5 plugs, dock firmware 44.0); at up to 0.31 s and from 0.66 s on
+ * it does (18 of 18). A dock approved at once starts them after about
+ * 0.25 s, but after about 0.47 s when the plug had to power the
+ * controller on, because the dock then appears 0.2 s later.
+ */
+void tb_apple_quirk_ts3plus(struct tb_switch *sw)
+{
+	unsigned int ms = READ_ONCE(apple_ts3plus_ms);
+
+	if (ms && tb_apple_rtd3(sw->tb->nhi))
+		sw->approve_at = (jiffies + msecs_to_jiffies(ms)) ?: 1;
+}
+
+/**
+ * tb_apple_approve_wait() - Wait until a device may be approved
+ * @sw: the device user space approves
+ *
+ * Called without tb->lock held.
+ *
+ * Return: %0, or the error to return to user space if a signal came.
+ */
+int tb_apple_approve_wait(struct tb_switch *sw)
+{
+	unsigned long at = sw->approve_at;
+	unsigned long now = jiffies;
+
+	if (!at || !time_after(at, now))
+		return 0;
+	tb_sw_dbg(sw, "approval waits %u ms\n", jiffies_to_msecs(at - now));
+	return msleep_interruptible(jiffies_to_msecs(at - now)) ?
+		restart_syscall() : 0;
 }
 
 /* Set by the firmware on a resume of the NHI (CTBT) */

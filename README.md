@@ -43,6 +43,11 @@ driver plus these additions:
   itself after 3 to 9 s if it had been awake for more than about 80
   minutes. Tested on the same machine: after 95 minutes awake, a suspend
   of 8 h and one of 1 h, each up to the alarm set for it.
+- The card reader of a CalDigit TS3 Plus dock works also when the dock
+  is plugged into a switched-off controller. Approved as soon as it
+  appears, the dock then loses its card reader until the next plug; the
+  driver holds the approval back for half a second. It can be switched
+  off (`apple_ts3plus_ms`, see "The parameters").
 - It does all this on the MacBookPro14,3 only. On any other computer the
   driver behaves like the kernel's own.
 
@@ -84,11 +89,18 @@ Tested with: the Arch package on two MacBookPro14,3 under CachyOS
 controllers, 21 of them 0 to 2 s after a switch-off; a USB 3 stick and a
 USB Ethernet adapter plugged into each side while it was off; the driver
 loaded a second time; hibernation with both controllers off; with
-kernel 7.3.7, suspend to RAM as above. The Ubuntu
-package on a MacBookPro14,3 under Kubuntu 26.04 (kernel 7.0.0-43): both
-controllers taken, one switched off 34 s after the install, the other
-kept on by a USB-C hub plugged into its side. Its build, install and
-removal on Ubuntu 26.04 with kernels 7.0.0-30, 7.0.0-43 and 7.0.0-44.
+kernel 7.3.7, suspend to RAM as above, and a Thunderbolt 3 dock
+(CalDigit TS3 Plus) with a monitor on its second Thunderbolt port,
+plugged into a switched-off controller: the dock's USB controllers,
+network port, card reader and sound and the monitor came up, the
+controller switched off about 30 s after the unplug, and the dock was
+back after a suspend to RAM. The same monitor on a USB-C to HDMI
+adapter, plugged straight into a switched-off controller, had its
+picture after 1.5 s. The Ubuntu package on a MacBookPro14,3 under
+Kubuntu 26.04 (kernel 7.0.0-43): both controllers taken, one switched
+off 34 s after the install, the other kept on by a USB-C hub plugged
+into its side. Its build, install and removal on Ubuntu 26.04 with
+kernels 7.0.0-30, 7.0.0-43 and 7.0.0-44.
 
 ## Install
 
@@ -190,8 +202,8 @@ Nothing else changes in any of these cases.
 
 | part | what it does |
 |---|---|
-| `drivers/thunderbolt/apple.c` | the power-off and the suspend to RAM, a new file of the kernel's Thunderbolt driver; the same for every kernel series |
-| `patches/7.3.patch` | the hooks that call it, for kernel 7.3 (mainline 7.3.6, which CachyOS's 7.3.6-1 uses unchanged): `pci.c`, `tb.c`, `tb.h`, `Makefile`; with a description at the top |
+| `drivers/thunderbolt/apple.c` | the power-off, the suspend to RAM and the wait for the TS3 Plus, a new file of the kernel's Thunderbolt driver; the same for every kernel series |
+| `patches/7.3.patch` | the hooks that call it, for kernel 7.3 (mainline 7.3.6, which CachyOS's 7.3.6-1 uses unchanged): `pci.c`, `quirks.c`, `switch.c`, `tb.c`, `tb.h`, `Makefile`; with a description at the top |
 | `patches/7.0.patch` | the same hooks for kernel 7.0 (Ubuntu 26.04's 7.0.0-44): in `nhi.c` instead of `pci.c`, which 7.0 does not have |
 | `dkms.conf`, `packaging/dkms/dkmsPrepare` | the DKMS build: the kernel's own `drivers/thunderbolt`, `apple.c` added, the patch of the kernel's series applied; on Ubuntu from `linux-source`, elsewhere from the copy below. A kernel it does not fit (a series without a patch, another `thunderbolt.h`) is skipped with one line and keeps its own driver |
 | `packaging/dkms/kernel/7.3.6` | mainline 7.3.6's `drivers/thunderbolt` and `include/linux/thunderbolt.h`, for distributions without a kernel source package; a kernel whose `thunderbolt.h` differs is refused |
@@ -324,6 +336,20 @@ nothing in Linux does.
   on Apple systems with Alpine Ridge when suspending" (v3): without it,
   he found, the controller's link stays down after the resume when a
   device is connected.
+- **The CalDigit TS3 Plus.** Approving the dock starts its USB
+  controllers. Started 0.41 to 0.47 s after the dock appears, the USB 3
+  link between one of them and the dock's card reader does not come up
+  until the next plug (5 of 5 plugs, dock firmware 44.0); up to 0.31 s
+  and from 0.66 s on it does (18 of 18). These times are for a
+  controller that is on, where an immediate approval starts them after
+  about 0.25 s. A plug into a switched-off controller first has to power
+  it up, the dock appears 0.2 s later, and an immediate approval falls
+  into that gap. So the kernel's list of device quirks has an entry for
+  this dock, and its approval waits until `apple_ts3plus_ms` after it
+  appeared. Plugged into a switched-off controller, the dock's USB
+  controllers and its network port are there 0.5 s later than without
+  the wait (1.9 instead of 1.4 s after the plug); sound and a monitor on
+  the dock are not delayed.
 
 Earlier work: Lukas Wunner's series "Runtime PM for Thunderbolt on Macs"
 (2017) switched off the Thunderbolt 1 and 2 controllers of older Macs
@@ -340,7 +366,8 @@ In `/sys/module/thunderbolt/parameters/`, set at boot with
 | parameter | default | what |
 |---|---|---|
 | `apple_rtd3` | `-1` | switch off idle Alpine Ridge controllers: `-1` on the MacBookPro14,3 only, `1` on every Mac whose firmware has `RTPC`, `0` never; read when the driver loads |
-| `apple_hold_ms` | `5000` | how long the xHCI is held resumed after a plug, in ms; writable |
+| `apple_hold_ms` | `5000` | how long the xHCI is held resumed after a plug, in milliseconds; writable |
+| `apple_ts3plus_ms` | `500` | approve a CalDigit TS3 Plus no sooner than this after it appeared, in milliseconds; `0` approves it at once; writable, for the next plug |
 
 ## Other Macs
 
@@ -357,12 +384,9 @@ the kernel version and the kernel's Thunderbolt lines.
 
 ## Open
 
-- **Suspend to RAM** was tried on AC only and only with USB devices.
-  The rest of the machine is not this driver's part: after S3 the
-  Touch Bar stays dark.
-- **A Thunderbolt device, a monitor.** Untried. A monitor in DisplayPort
-  mode on a switched-off controller is the case most likely to need
-  more.
+- **Suspend to RAM** with a Thunderbolt device was tried once, with the
+  dock and on AC. The rest of the machine is not this driver's part:
+  after S3 the Touch Bar stays dark.
 - **A plug in the 1 s after a switch-off** is ignored, together with the
   controller's own notifies: unplug and plug again.
 - **What would not go upstream as it is.** Three things. The four PCIe
