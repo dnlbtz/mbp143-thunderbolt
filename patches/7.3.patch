@@ -45,6 +45,9 @@ RTPC, 0 never):
   decided in the root port's prepare, after user space is frozen: a
   controller that a config space read has powered up again takes the way
   below.
+- Let the NHI suspend once the xHCI has and no USB device is left. The
+  firmware does not report the unplug of a USB device that was plugged
+  in during a suspend to RAM, and the controller would stay on.
 - Keep a controller that is on over a suspend to RAM. The NHI's noirq
   suspend puts the link controllers to sleep, and the controller drops
   off the bus before the PCI core saves the config space of its PCIe

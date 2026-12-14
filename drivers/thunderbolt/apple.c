@@ -256,9 +256,18 @@ static void apple_off_work(struct work_struct *work)
 	if ((ap->off && !READ_ONCE(ap->repowered)) || ap->held ||
 	    ap->sleeping || READ_ONCE(ap->removing))
 		return;
-	/* The NHI's runtime suspend schedules this again */
-	if (!pm_runtime_suspended(&ap->nhi_pdev->dev))
+	/*
+	 * The NHI's runtime suspend schedules this again. While a USB
+	 * device was connected the domain refused it, and only an unplug's
+	 * notify makes the NHI try again; after a plug during a suspend to
+	 * RAM the firmware does not report the unplug. So try here, once
+	 * the xHCI has suspended.
+	 */
+	if (!pm_runtime_suspended(&ap->nhi_pdev->dev)) {
+		if (pm_runtime_suspended(&ap->xhci->dev))
+			pm_request_autosuspend(&ap->nhi_pdev->dev);
 		return;
+	}
 	/* A plug or unplug schedules this again */
 	if (!apple_xhci_empty(ap)) {
 		pci_dbg(ap->nhi_pdev, "USB device connected, keeping power\n");

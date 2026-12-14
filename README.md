@@ -308,7 +308,10 @@ nothing in Linux does.
   has been switched on that way shortly before goes through the suspend
   described next. The firmware switches the controller on at the wake;
   the driver then resumes it as after a plug, so that a device plugged
-  in meanwhile is seen, and switches it off again when it is idle.
+  in meanwhile is seen, and switches it off again when it is idle. The
+  firmware does not report the unplug of a USB device that was plugged
+  in during the sleep; so the driver also starts the switch-off when
+  the xHCI has suspended, which it does after every unplug.
 - **Suspend to RAM with the controller on.** The NHI's suspend puts the
   link controllers to sleep, and the controller drops off the bus with
   its PCIe switch before the PCI core saves the switch ports' config
