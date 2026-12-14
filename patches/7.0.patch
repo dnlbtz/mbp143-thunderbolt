@@ -34,9 +34,18 @@ RTPC, 0 never):
   sends Notify(NHI0, 0); its handler resumes the NHI, which powers the
   chain up, and holds the xHCI resumed for apple_hold_ms so that a USB
   device can connect.
-- Power the controller up before system sleep and on removal: the
-  firmware resets the machine at _PTS when it finds one off.
-- Keep both controllers over a suspend to RAM. The NHI's noirq
+- Power the controller up before hibernation and on removal: for a
+  power off the firmware's _PTS reads both controllers, and a read of
+  one without power resets the machine.
+- Leave a controller that is off without power over a suspend to RAM.
+  Powering it up just before the suspend made the machine wake after
+  3 to 9 s if it had been awake for more than about 80 minutes. The root
+  port and all devices below it are marked as syscore devices for that
+  suspend, so that the PM core calls none of their callbacks. That is
+  decided in the root port's prepare, after user space is frozen: a
+  controller that a config space read has powered up again takes the way
+  below.
+- Keep a controller that is on over a suspend to RAM. The NHI's noirq
   suspend puts the link controllers to sleep, and the controller drops
   off the bus before the PCI core saves the config space of its PCIe
   switch ports: saved then it reads all ones, and after the resume the

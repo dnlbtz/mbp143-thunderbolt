@@ -44,9 +44,13 @@
  * without the NHI (by a config space read) is taken down again here once
  * the upstream port is idle.
  *
- * Before system sleep, hibernation and power off the controller is
- * powered up again: the firmware resets the machine at _PTS when it finds
- * the controller off. Suspend to RAM needs two things more: SXFP(0)
+ * Before hibernation and power off the controller is powered up again:
+ * the firmware's _PTS(5) reads both controllers, and a read of one
+ * without power resets the machine. Its _PTS(3) reads neither, and a
+ * controller that is off stays off over a suspend to RAM: powering it
+ * up just before made the EC end the sleep after 3 to 9 s when the
+ * machine had been awake for more than about 80 minutes
+ * (apple_bridge_prepare()). One that is on needs two things: SXFP(0)
  * before the host router sleeps, and the config space of the
  * controller's PCIe switch saved before the controller drops off the
  * bus (tb_apple_suspend_noirq(), apple_bridge_suspend_late()).
@@ -93,8 +97,9 @@ MODULE_PARM_DESC(apple_hold_ms,
  *	       again since the cut (a config space read, say)
  * @removing: tb_apple_remove() has started
  * @held: the xHCI is held resumed after a notify
- * @sleeping: system sleep is in progress, keep everything on
- * @pm_held: the PM notifier holds the NHI and the xHCI resumed
+ * @sleeping: system sleep is in progress, no power off
+ * @pm_held: the NHI and the xHCI are held resumed for the system sleep
+ * @s3off: the controller stays off over this suspend to RAM
  * @notify: the notify handler is installed
  * @quiet: the power off is in progress, its own notifies are ignored
  * @quiet_until: and until then (jiffies)
@@ -116,6 +121,7 @@ struct tb_apple {
 	bool held;
 	bool sleeping;
 	bool pm_held;
+	bool s3off;
 	bool notify;
 	bool quiet;
 	unsigned long quiet_until;
@@ -135,7 +141,9 @@ static DEFINE_MUTEX(apple_list_lock);
  * dereference it run only while the NHI or the bridges above it change
  * their runtime PM state: the NHI's runtime PM callbacks,
  * tb_apple_usb_busy() from the domain's runtime suspend, and the
- * bridges' callbacks through apple_find_bridge(). Of those bridges the
+ * bridges' callbacks through apple_find_bridge(). The root port's
+ * prepare (apple_find_root()) runs with user space frozen, when no
+ * driver is being removed. Of those bridges the
  * upstream port is above the NHI, and the xHCI's downstream port above
  * the xHCI, which tb_apple_remove() resumes too. tb_apple_rtd3() only
  * tests the pointer.
@@ -355,6 +363,18 @@ static struct tb_apple *apple_find_bridge(struct pci_dev *pdev)
 	return NULL;
 }
 
+/* The controller below this root port */
+static struct tb_apple *apple_find_root(struct pci_dev *pdev)
+{
+	struct tb_apple *ap;
+
+	guard(mutex)(&apple_list_lock);
+	list_for_each_entry(ap, &apple_list, list)
+		if (pcie_find_root_port(ap->nhi_pdev) == pdev)
+			return ap;
+	return NULL;
+}
+
 static int apple_bridge_runtime_resume(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
@@ -364,6 +384,10 @@ static int apple_bridge_runtime_resume(struct device *dev)
 	if (ap && ap->ups == pdev && READ_ONCE(ap->off)) {
 		WRITE_ONCE(ap->repowered, true);
 		pci_dbg(ap->nhi_pdev, "powered up without the NHI\n");
+		/* User space is frozen, so only the kernel could do this */
+		if (READ_ONCE(ap->s3off))
+			pci_warn(ap->nhi_pdev,
+				 "powered up on the way into the suspend\n");
 	}
 	return pci_bus_type.pm->runtime_resume(dev);
 }
@@ -416,6 +440,93 @@ static int apple_bridge_runtime_suspend(struct device *dev)
 	return 0;
 }
 
+/* Called with ap->lock held */
+static void apple_power_on_locked(struct tb_apple *ap)
+{
+	cancel_delayed_work(&ap->off_work);
+	WRITE_ONCE(ap->repowered, false);
+	if (ap->off) {
+		apple_set_rtpc(ap, 1);
+		ap->off = false;
+		pci_info(ap->nhi_pdev, "powering the controller on\n");
+	}
+}
+
+/* For a system sleep: power the controller up and keep it on */
+static void apple_hold_on(struct tb_apple *ap)
+{
+	scoped_guard(mutex, &ap->lock)
+		apple_power_on_locked(ap);
+	if (!ap->pm_held) {
+		pm_runtime_get_sync(&ap->nhi_pdev->dev);
+		pm_runtime_get_sync(&ap->xhci->dev);
+		ap->pm_held = true;
+	}
+}
+
+static int apple_set_syscore(struct device *dev, void *data)
+{
+	bool *on = data;
+
+	dev_pm_syscore_device(dev, *on);
+	return device_for_each_child(dev, data, apple_set_syscore);
+}
+
+/*
+ * Leave the controller off over a suspend to RAM. The PM core would
+ * resume the chain: the PCI core wants every bridge in D0 for a system
+ * sleep, the NHI's and the xHCI's drivers do not take part in smart
+ * suspend, and the root hubs are resumed for their wakeup setting. With
+ * the syscore flag set on the root port and all devices below it, the PM
+ * core calls none of their callbacks, in no phase, so they stay runtime
+ * suspended and in D3cold, with the config space saved at the cut.
+ * direct_complete would do the same, but the root hubs' port devices are
+ * never runtime suspended, which rules it out for all their parents.
+ */
+static bool apple_stay_off(struct tb_apple *ap, struct pci_dev *root)
+{
+	bool on = true;
+
+	guard(mutex)(&ap->lock);
+	/*
+	 * Off, and not powered up again since by a config space read: a
+	 * controller with power has to go through the whole suspend.
+	 */
+	if (!pm_suspend_via_firmware() || !ap->off ||
+	    READ_ONCE(ap->repowered) || ap->held ||
+	    !pm_runtime_suspended(&root->dev) ||
+	    !pm_runtime_suspended(&ap->ups->dev) ||
+	    !pm_runtime_suspended(&ap->nhi_pdev->dev) ||
+	    !pm_runtime_suspended(&ap->xhci->dev))
+		return false;
+	apple_set_syscore(&root->dev, &on);
+	WRITE_ONCE(ap->s3off, true);
+	pci_info(ap->nhi_pdev, "staying off over the suspend\n");
+	return true;
+}
+
+/*
+ * The decision is made in the root port's prepare: user space is frozen
+ * by then and can no longer power the controller up with a config space
+ * read, and the devices below the root port have not been prepared yet.
+ */
+static int apple_bridge_prepare(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+
+	if (pci_pcie_type(pdev) == PCI_EXP_TYPE_ROOT_PORT) {
+		struct tb_apple *ap = apple_find_root(pdev);
+
+		/* With pm_held it is on already, for a hibernation, say */
+		if (ap && READ_ONCE(ap->sleeping) && !ap->pm_held) {
+			if (apple_stay_off(ap, pdev))
+				return 0;
+			apple_hold_on(ap);
+		}
+	}
+	return pci_bus_type.pm->prepare(dev);
+}
+
 /*
  * Suspend to RAM: the NHI's noirq suspend puts the link controllers to
  * sleep, and the controller drops off the bus with its PCIe switch,
@@ -456,6 +567,7 @@ static void apple_bridges_domain(struct tb_apple *ap, bool on)
 			apple_bridge_runtime_suspend;
 		apple_bridge_pm_domain.ops.runtime_resume =
 			apple_bridge_runtime_resume;
+		apple_bridge_pm_domain.ops.prepare = apple_bridge_prepare;
 		apple_bridge_pm_domain.ops.suspend_late =
 			apple_bridge_suspend_late;
 	}
@@ -466,18 +578,6 @@ static void apple_bridges_domain(struct tb_apple *ap, bool on)
 			br[i]->dev.pm_domain = &apple_bridge_pm_domain;
 		else if (!on && br[i]->dev.pm_domain == &apple_bridge_pm_domain)
 			br[i]->dev.pm_domain = NULL;
-	}
-}
-
-/* Called with ap->lock held */
-static void apple_power_on_locked(struct tb_apple *ap)
-{
-	cancel_delayed_work(&ap->off_work);
-	WRITE_ONCE(ap->repowered, false);
-	if (ap->off) {
-		apple_set_rtpc(ap, 1);
-		ap->off = false;
-		pci_info(ap->nhi_pdev, "powering the controller on\n");
 	}
 }
 
@@ -501,8 +601,12 @@ static void apple_wake_work(struct work_struct *work)
 	struct tb_apple *ap = container_of(work, struct tb_apple, wake_work);
 	struct device *dev = &ap->nhi_pdev->dev;
 
-	scoped_guard(mutex, &ap->lock)
+	scoped_guard(mutex, &ap->lock) {
+		/* apple_pm_done() queues this again after the resume */
+		if (ap->s3off)
+			return;
 		apple_power_on_locked(ap);
+	}
 
 	/* Powers the chain up through the _PS0 methods */
 	pm_runtime_get_sync(dev);
@@ -636,36 +740,66 @@ void tb_apple_suspend_noirq(struct tb *tb)
 		tb_sw_dbg(sw, "SXFP(0) called\n");
 }
 
+static void apple_pm_done(struct tb_apple *ap)
+{
+	struct pci_dev *root = pcie_find_root_port(ap->nhi_pdev);
+	bool on = false;
+	bool s3off;
+
+	scoped_guard(mutex, &ap->lock) {
+		s3off = ap->s3off;
+		if (s3off)
+			apple_set_syscore(&root->dev, &on);
+		WRITE_ONCE(ap->s3off, false);
+		WRITE_ONCE(ap->sleeping, false);
+	}
+	if (s3off) {
+		/*
+		 * The firmware has powered the controller up at the wake, and
+		 * something may have been plugged in meanwhile. Resume the
+		 * chain as after a plug; the idle power off cuts it again.
+		 */
+		pci_dbg(ap->nhi_pdev, "back from the suspend\n");
+		queue_work(system_dfl_wq, &ap->wake_work);
+		return;
+	}
+	if (ap->pm_held) {
+		pm_runtime_put(&ap->xhci->dev);
+		pm_runtime_mark_last_busy(&ap->nhi_pdev->dev);
+		pm_runtime_put_autosuspend(&ap->nhi_pdev->dev);
+		ap->pm_held = false;
+	}
+	/* For a power off that was due while sleeping was set */
+	mod_delayed_work(system_dfl_wq, &ap->off_work,
+			 msecs_to_jiffies(APPLE_OFF_DELAY_MS));
+}
+
 static int apple_pm_notify(struct notifier_block *nb, unsigned long action,
 			   void *data)
 {
 	struct tb_apple *ap = container_of(nb, struct tb_apple, pm_nb);
+	bool off;
 
 	switch (action) {
-	case PM_HIBERNATION_PREPARE:
 	case PM_SUSPEND_PREPARE:
-	case PM_RESTORE_PREPARE:
 		scoped_guard(mutex, &ap->lock) {
-			ap->sleeping = true;
-			apple_power_on_locked(ap);
+			WRITE_ONCE(ap->sleeping, true);
+			off = ap->off;
 		}
-		if (!ap->pm_held) {
-			pm_runtime_get_sync(&ap->nhi_pdev->dev);
-			pm_runtime_get_sync(&ap->xhci->dev);
-			ap->pm_held = true;
-		}
+		/* What is off is left to apple_bridge_prepare() */
+		if (!off)
+			apple_hold_on(ap);
+		break;
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
+		scoped_guard(mutex, &ap->lock)
+			WRITE_ONCE(ap->sleeping, true);
+		apple_hold_on(ap);
 		break;
 	case PM_POST_HIBERNATION:
 	case PM_POST_SUSPEND:
 	case PM_POST_RESTORE:
-		if (ap->pm_held) {
-			pm_runtime_put(&ap->xhci->dev);
-			pm_runtime_mark_last_busy(&ap->nhi_pdev->dev);
-			pm_runtime_put_autosuspend(&ap->nhi_pdev->dev);
-			ap->pm_held = false;
-		}
-		scoped_guard(mutex, &ap->lock)
-			ap->sleeping = false;
+		apple_pm_done(ap);
 		break;
 	}
 	return NOTIFY_DONE;

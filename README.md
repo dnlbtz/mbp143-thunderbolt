@@ -38,6 +38,11 @@ driver plus these additions:
   in and with a USB 3 stick on either side, both controllers and the
   stick back each time. Other parts of this machine still need work
   for S3 (see "Open").
+- A controller that is switched off stays off during a suspend to RAM.
+  Switching it on just before the suspend made the machine wake by
+  itself after 3 to 9 s if it had been awake for more than about 80
+  minutes. Tested on the same machine: after 95 minutes awake, a suspend
+  of 8 h and one of 1 h, each up to the alarm set for it.
 - It does all this on the MacBookPro14,3 only. On any other computer the
   driver behaves like the kernel's own.
 
@@ -289,21 +294,32 @@ nothing in Linux does.
 - **pciehp and acpiphp.** The NHI and the xHCI are marked
   `pci_ignore_hotplug()`, so the links going down are not taken for an
   unplug.
-- **System sleep, power off.** A sleep notifier switches the controller
-  on and holds it before suspend, hibernation and restore; removing the
-  driver (also at power off) switches it on. The firmware resets the
-  machine at `_PTS` when it finds a controller off.
-- **Suspend to RAM.** The NHI's suspend puts the link controllers to
-  sleep, and the controller drops off the bus with its PCIe switch
-  before the PCI core saves the switch ports' config space. Saved then
-  it would read all ones, and after the resume the ports would have bus
-  numbers `ff` and lose the devices below them. So the switch ports save
-  it a step earlier, in their `suspend_late`. And before the host
-  router sleeps, the driver clears bit 26 of the plug events register
-  `CS_20` and calls the firmware's `SXFP(0)` under the NHI, from
-  Francisco Beltrán Millalén's patch "thunderbolt: Call SXFP() on Apple
-  systems with Alpine Ridge when suspending" (v3): without it, he
-  found, the controller's link stays down after the resume when a
+- **Hibernation, power off.** A sleep notifier switches the controller
+  on and holds it before hibernation and restore; removing the driver
+  (also at power off) switches it on. For a power off the firmware's
+  `_PTS` reads both controllers, and a read of a controller without
+  power resets the machine.
+- **Suspend to RAM with the controller off.** It stays off. Linux would
+  switch it on to suspend its devices; so for this suspend the driver
+  marks the root port and every device below it as `syscore` devices,
+  whose suspend and resume callbacks the kernel does not call. It does
+  so in the root port's `prepare`, when user space is frozen and can no
+  longer switch the controller on with a config space read; one that
+  has been switched on that way shortly before goes through the suspend
+  described next. The firmware switches the controller on at the wake;
+  the driver then resumes it as after a plug, so that a device plugged
+  in meanwhile is seen, and switches it off again when it is idle.
+- **Suspend to RAM with the controller on.** The NHI's suspend puts the
+  link controllers to sleep, and the controller drops off the bus with
+  its PCIe switch before the PCI core saves the switch ports' config
+  space. Saved then it would read all ones, and after the resume the
+  ports would have bus numbers `ff` and lose the devices below them. So
+  the switch ports save it a step earlier, in their `suspend_late`. And
+  before the host router sleeps, the driver clears bit 26 of the plug
+  events register `CS_20` and calls the firmware's `SXFP(0)` under the
+  NHI, from Francisco Beltrán Millalén's patch "thunderbolt: Call SXFP()
+  on Apple systems with Alpine Ridge when suspending" (v3): without it,
+  he found, the controller's link stays down after the resume when a
   device is connected.
 
 Earlier work: Lukas Wunner's series "Runtime PM for Thunderbolt on Macs"
