@@ -85,6 +85,48 @@ module_param(apple_ts3plus_ms, uint, 0644);
 MODULE_PARM_DESC(apple_ts3plus_ms,
 		 "approve a CalDigit TS3 Plus no sooner than this after it appeared, so that its card reader works (ms, 0: at once, default: 500)");
 
+/*
+ * A USB 2 only device in a port of a controller that is off: its USB 2
+ * lines end at the chipset's xHCI, so it does not keep the controller on,
+ * but after a suspend to RAM with the controller off the controller does
+ * not come back until the next restart.
+ */
+enum {
+	APPLE_USB2_NOTHING,	/* as 1.0.1: the controller is lost */
+	APPLE_USB2_KEEP,	/* keep the controller on while one is in */
+	APPLE_USB2_POWERUP,	/* power the controller up for the suspend */
+	APPLE_USB2_RESET,	/* reset the ports after the wake, if all are off */
+};
+
+static int apple_usb2_suspend = APPLE_USB2_POWERUP;
+module_param(apple_usb2_suspend, int, 0644);
+MODULE_PARM_DESC(apple_usb2_suspend,
+		 "a USB 2 device in a port, over a suspend to RAM: 0 nothing (its controller is lost), 1 keep the controller on while one is in, 2 power the controller up for the suspend, 3 reset the USB-C port controllers after the wake, or as 1 while the other side's controller is in use and on other Macs than the MacBookPro14,3 (default: 2)");
+
+static unsigned int apple_wake_ms;
+module_param(apple_wake_ms, uint, 0644);
+MODULE_PARM_DESC(apple_wake_ms,
+		 "power a controller that stayed off over a suspend to RAM up this long after the wake (ms, default: 0)");
+
+/*
+ * The MacBookPro14,3's pads, as its ACPI methods number them. A side's
+ * two USB-C port controllers switch Alpine Ridge's 3.3 V, and one with a
+ * device attached keeps it on, whatever the power requests say. So only
+ * their reset, one line for all four, restarts a controller with a
+ * device in its port. A power-up 1.5 s after the wake worked 7 of 7, the
+ * reset's 1 s included.
+ */
+#define APPLE_PAD_PORT_RESET	0x0105000a	/* GPP_F10, active high */
+#define APPLE_PAD_LOW_GPIO	0x1c03		/* mode, level and output */
+#define APPLE_PAD_TX_OFF	0x0100
+#define APPLE_RESET_MS		1000
+#define APPLE_RESET_WAIT_MS	2000		/* the reset and 1 s more */
+
+/* Thunderbolt and USB power requests of both controllers, GPP_H */
+static const u32 apple_pad_requests[] = {
+	0x01070004, 0x01070007, 0x01070005, 0x01070008,
+};
+
 #define APPLE_OFF_DELAY_MS	1000
 #define APPLE_QUIET_MS		1000
 /* Between the downstream ports' D3 and the cut, as on macOS */
@@ -96,12 +138,15 @@ MODULE_PARM_DESC(apple_ts3plus_ms,
  * @nhi: the NHI
  * @nhi_pdev: the NHI's PCI device
  * @xhci: the xHCI of the same controller (a reference is held)
+ * @pch_xhci: the chipset's xHCI, where the ports' USB 2 lines end (a
+ *	      reference is held), or %NULL
  * @ups: the upstream port, whose _PS0 powers the controller up
  * @lock: serializes power off, power on and the hold
  * @off: the chain was taken down and its power cut
  * @repowered: something other than the NHI has powered the chain up
  *	       again since the cut (a config space read, say)
- * @removing: tb_apple_remove() has started
+ * @usb2_only: only a USB 2 device in a port keeps the controller on
+ * @removing: tb_apple_remove() has started, set under apple_list_lock
  * @held: the xHCI is held resumed after a notify
  * @sleeping: system sleep is in progress, no power off
  * @pm_held: the NHI and the xHCI are held resumed for the system sleep
@@ -110,6 +155,7 @@ MODULE_PARM_DESC(apple_ts3plus_ms,
  * @quiet: the power off is in progress, its own notifies are ignored
  * @quiet_until: and until then (jiffies)
  * @wake_work: handles a plug notify
+ * @resume_work: powers the controller up after a suspend to RAM
  * @release_work: ends the hold of the xHCI
  * @off_work: powers the controller off when idle
  * @pm_nb: system sleep notifier
@@ -119,10 +165,12 @@ struct tb_apple {
 	struct tb_nhi *nhi;
 	struct pci_dev *nhi_pdev;
 	struct pci_dev *xhci;
+	struct pci_dev *pch_xhci;
 	struct pci_dev *ups;
 	struct mutex lock;
 	bool off;
 	bool repowered;
+	bool usb2_only;
 	bool removing;
 	bool held;
 	bool sleeping;
@@ -132,6 +180,7 @@ struct tb_apple {
 	bool quiet;
 	unsigned long quiet_until;
 	struct work_struct wake_work;
+	struct delayed_work resume_work;
 	struct delayed_work release_work;
 	struct delayed_work off_work;
 	struct notifier_block pm_nb;
@@ -139,6 +188,11 @@ struct tb_apple {
 
 static LIST_HEAD(apple_list);
 static DEFINE_MUTEX(apple_list_lock);
+
+/* The ports are reset after this suspend; the power-ups wait for it */
+static bool apple_ports_reset;
+/* Until the first controller's apple_pm_done() has started it */
+static bool apple_ports_reset_due;
 
 /*
  * The controller's state, if the driver powers it off. Callers use the
@@ -214,6 +268,111 @@ static bool apple_xhci_empty(struct tb_apple *ap)
 	return !device_for_each_child(&ap->xhci->dev, NULL, apple_root_hub_busy);
 }
 
+struct apple_usb2_find {
+	const char *xhci;	/* the controller's xHCI in ACPI, "XHC2" */
+	struct device *dev;
+};
+
+/*
+ * A USB device on a port of the chipset's xHCI whose USB 3 companion is
+ * on this controller's xHCI. The firmware names the companion in the
+ * port's SSP package: { "XHC2", 4 } under \_SB.PCI0.XHC1.RHUB.HS05. A
+ * USB device's ACPI companion is its port's.
+ */
+static int apple_usb2_port(struct device *dev, void *data)
+{
+	struct apple_usb2_find *f = data;
+	struct acpi_buffer buf = { ACPI_ALLOCATE_BUFFER, NULL };
+	acpi_handle h = ACPI_HANDLE(dev);
+	union acpi_object *obj;
+	int ret = 0;
+
+	if (!apple_is_usb_device(dev, NULL) || !h ||
+	    ACPI_FAILURE(acpi_evaluate_object(h, "SSP", NULL, &buf)))
+		return 0;
+	obj = buf.pointer;
+	if (obj && obj->type == ACPI_TYPE_PACKAGE && obj->package.count &&
+	    obj->package.elements[0].type == ACPI_TYPE_STRING &&
+	    !strcmp(obj->package.elements[0].string.pointer, f->xhci)) {
+		f->dev = dev;
+		ret = 1;
+	}
+	kfree(buf.pointer);
+	return ret;
+}
+
+static int apple_usb2_hub(struct device *dev, void *data)
+{
+	if (!apple_is_usb_device(dev, NULL))
+		return 0;
+	return device_for_each_child(dev, data, apple_usb2_port);
+}
+
+/* The USB 2 device in one of the controller's ports, or %NULL */
+static struct device *apple_usb2_device(struct tb_apple *ap)
+{
+	struct acpi_device *adev = ACPI_COMPANION(&ap->xhci->dev);
+	struct apple_usb2_find f = {};
+
+	if (!ap->pch_xhci || !adev)
+		return NULL;
+	f.xhci = acpi_device_bid(adev);
+	device_for_each_child(&ap->pch_xhci->dev, &f, apple_usb2_hub);
+	return f.dev;
+}
+
+/*
+ * Is another controller on for more than a USB 2 device? The ports cannot
+ * be reset then. Called with apple_list_lock held.
+ */
+static bool apple_other_in_use(struct tb_apple *ap)
+{
+	struct tb_apple *other;
+
+	list_for_each_entry(other, &apple_list, list)
+		if (other != ap && !READ_ONCE(other->off) && !other->usb2_only)
+			return true;
+	return false;
+}
+
+/*
+ * Does a USB 2 device keep the controller on? With @store the answer is
+ * noted in the same step, so that two controllers with nothing but a
+ * USB 2 device each do not keep one another on.
+ */
+static bool apple_usb2_keeps(struct tb_apple *ap, bool store)
+{
+	int mode = READ_ONCE(apple_usb2_suspend);
+	bool keeps = (mode == APPLE_USB2_KEEP || mode == APPLE_USB2_RESET) &&
+		     apple_usb2_device(ap);
+
+	guard(mutex)(&apple_list_lock);
+	if (keeps && mode == APPLE_USB2_RESET &&
+	    dmi_match(DMI_PRODUCT_NAME, "MacBookPro14,3"))
+		keeps = apple_other_in_use(ap);
+	if (store)
+		ap->usb2_only = keeps;
+	return keeps;
+}
+
+/*
+ * This controller is in use, or was just powered off: with
+ * apple_usb2_suspend 3 one with a USB 2 device that is off has to go on
+ * now, or the other way round. Its off_work decides.
+ */
+static void apple_check_others(struct tb_apple *ap)
+{
+	struct tb_apple *other;
+
+	if (READ_ONCE(apple_usb2_suspend) != APPLE_USB2_RESET)
+		return;
+	guard(mutex)(&apple_list_lock);
+	list_for_each_entry(other, &apple_list, list)
+		if (other != ap && READ_ONCE(other->off) != ap->off)
+			queue_delayed_work(system_dfl_wq, &other->off_work,
+					   msecs_to_jiffies(APPLE_OFF_DELAY_MS));
+}
+
 /**
  * tb_apple_usb_busy() - Does a USB device keep the controller powered
  * @nhi: the NHI
@@ -228,8 +387,84 @@ bool tb_apple_usb_busy(struct tb_nhi *nhi)
 {
 	struct tb_apple *ap = apple_find(nhi);
 
-	return ap && !apple_xhci_empty(ap);
+	if (!ap)
+		return false;
+	if (!apple_xhci_empty(ap)) {
+		scoped_guard(mutex, &apple_list_lock)
+			ap->usb2_only = false;
+		return true;
+	}
+	return apple_usb2_keeps(ap, true);
 }
+
+static int apple_pad_call(char *method, u32 pad, int val)
+{
+	union acpi_object args[2] = {
+		{ .integer = { ACPI_TYPE_INTEGER, pad } },
+		{ .integer = { ACPI_TYPE_INTEGER, val } },
+	};
+	struct acpi_object_list list = { val < 0 ? 1 : 2, args };
+
+	return ACPI_FAILURE(acpi_evaluate_object(NULL, method, &list, NULL)) ?
+		-EIO : 0;
+}
+
+static int apple_pad_drive(u32 pad, int val)
+{
+	return apple_pad_call("\\_SB.SGOV", pad, val) ?:
+	       apple_pad_call("\\_SB.SGDO", pad, -1);
+}
+
+/* Is every other controller off, so that a reset of all ports is safe */
+static bool apple_others_off(struct tb_apple *ap)
+{
+	struct tb_apple *other;
+
+	guard(mutex)(&apple_list_lock);
+	list_for_each_entry(other, &apple_list, list)
+		if (other != ap && (!READ_ONCE(other->off) ||
+				    READ_ONCE(other->repowered)))
+			return false;
+	return true;
+}
+
+/*
+ * Restart the USB-C port controllers while the controllers are off.
+ * Everything on the ports, the charger too, is gone for a moment.
+ */
+static void apple_ports_reset_work(struct work_struct *work)
+{
+	union acpi_object arg = {
+		.integer = { ACPI_TYPE_INTEGER, APPLE_PAD_PORT_RESET }
+	};
+	struct acpi_object_list list = { 1, &arg };
+	unsigned long long raw;
+	int i;
+
+	if (!apple_others_off(NULL)) {
+		pr_warn("thunderbolt: a controller is on, USB-C ports not reset\n");
+		return;
+	}
+	/* The SSD's power and reset are pads of the same group: make sure */
+	if (ACPI_FAILURE(acpi_evaluate_integer(NULL, "\\_SB.GPC0", &list,
+					       &raw)) ||
+	    !raw || raw & APPLE_PAD_LOW_GPIO) {
+		pr_warn("thunderbolt: unexpected reset pad, USB-C ports not reset\n");
+		return;
+	}
+	/* The firmware has set the requests at the wake; _PS0 sets them again */
+	for (i = 0; i < ARRAY_SIZE(apple_pad_requests); i++)
+		if (apple_pad_drive(apple_pad_requests[i], 0))
+			return;
+	pr_info("thunderbolt: resetting the USB-C ports\n");
+	if (!apple_pad_drive(APPLE_PAD_PORT_RESET, 1))
+		msleep(APPLE_RESET_MS);
+	apple_pad_call("\\_SB.SGOV", APPLE_PAD_PORT_RESET, 0);
+	if (raw & APPLE_PAD_TX_OFF)
+		apple_pad_call("\\_SB.SGDI", APPLE_PAD_PORT_RESET, -1);
+}
+
+static DECLARE_WORK(apple_ports_work, apple_ports_reset_work);
 
 static void apple_wait_suspended(struct device *dev)
 {
@@ -258,10 +493,20 @@ static void apple_off_work(struct work_struct *work)
 
 	guard(mutex)(&ap->lock);
 
-	/* Cut again what came up without the NHI */
-	if ((ap->off && !READ_ONCE(ap->repowered)) || ap->held ||
-	    ap->sleeping || READ_ONCE(ap->removing))
+	if (ap->held || ap->sleeping || READ_ONCE(ap->removing))
 		return;
+	/* Off: only apple_check_others() may want it on */
+	if (ap->off && !READ_ONCE(ap->repowered)) {
+		if (!apple_usb2_keeps(ap, false))
+			return;
+		pci_info(ap->nhi_pdev,
+			 "USB 2 device in a port and the other controller in use, powering up\n");
+		guard(mutex)(&apple_list_lock);
+		if (!ap->removing)
+			queue_work(system_dfl_wq, &ap->wake_work);
+		return;
+	}
+	/* Cut again below what came up without the NHI */
 	/*
 	 * The NHI's runtime suspend schedules this again. While a USB
 	 * device was connected the domain refused it, and only an unplug's
@@ -272,11 +517,22 @@ static void apple_off_work(struct work_struct *work)
 	if (!pm_runtime_suspended(&ap->nhi_pdev->dev)) {
 		if (pm_runtime_suspended(&ap->xhci->dev))
 			pm_request_autosuspend(&ap->nhi_pdev->dev);
+		apple_check_others(ap);
 		return;
 	}
 	/* A plug or unplug schedules this again */
 	if (!apple_xhci_empty(ap)) {
 		pci_dbg(ap->nhi_pdev, "USB device connected, keeping power\n");
+		return;
+	}
+	/*
+	 * The NHI suspended before the device came up on the chipset's
+	 * xHCI: resume it, the domain then refuses to suspend again.
+	 */
+	if (apple_usb2_keeps(ap, false)) {
+		pci_info(ap->nhi_pdev, "USB 2 device %s in a port, keeping power\n",
+			 dev_name(apple_usb2_device(ap) ?: &ap->xhci->dev));
+		pm_request_resume(&ap->nhi_pdev->dev);
 		return;
 	}
 	/* The suspend of the xHCI's downstream port schedules this again */
@@ -342,8 +598,10 @@ static void apple_off_work(struct work_struct *work)
 	WRITE_ONCE(ap->quiet_until,
 		   jiffies + msecs_to_jiffies(APPLE_QUIET_MS));
 	WRITE_ONCE(ap->quiet, false);
-	if (ap->off)
+	if (ap->off) {
 		pci_info(ap->nhi_pdev, "powering the controller off\n");
+		apple_check_others(ap);
+	}
 }
 
 /*
@@ -460,6 +718,9 @@ static void apple_power_on_locked(struct tb_apple *ap)
 {
 	cancel_delayed_work(&ap->off_work);
 	WRITE_ONCE(ap->repowered, false);
+	/* Until the domain's next runtime suspend finds out */
+	scoped_guard(mutex, &apple_list_lock)
+		ap->usb2_only = false;
 	if (ap->off) {
 		apple_set_rtpc(ap, 1);
 		ap->off = false;
@@ -500,6 +761,7 @@ static int apple_set_syscore(struct device *dev, void *data)
  */
 static bool apple_stay_off(struct tb_apple *ap, struct pci_dev *root)
 {
+	struct device *usb2;
 	bool on = true;
 
 	guard(mutex)(&ap->lock);
@@ -514,6 +776,40 @@ static bool apple_stay_off(struct tb_apple *ap, struct pci_dev *root)
 	    !pm_runtime_suspended(&ap->nhi_pdev->dev) ||
 	    !pm_runtime_suspended(&ap->xhci->dev))
 		return false;
+	/*
+	 * A USB 2 device in a port: the controller would be lost. With
+	 * apple_usb2_suspend 1, or 3 and the other controller in use, it is
+	 * here only if one of the two was plugged in just now.
+	 */
+	switch (READ_ONCE(apple_usb2_suspend)) {
+	case APPLE_USB2_KEEP:
+	case APPLE_USB2_POWERUP:
+		usb2 = apple_usb2_device(ap);
+		if (usb2) {
+			pci_info(ap->nhi_pdev,
+				 "USB 2 device %s in a port, powering up for the suspend\n",
+				 dev_name(usb2));
+			return false;
+		}
+		break;
+	case APPLE_USB2_RESET:
+		usb2 = apple_usb2_device(ap);
+		if (!usb2)
+			break;
+		if (!dmi_match(DMI_PRODUCT_NAME, "MacBookPro14,3") ||
+		    !apple_others_off(ap)) {
+			pci_info(ap->nhi_pdev,
+				 "USB 2 device %s in a port and no reset possible, powering up for the suspend\n",
+				 dev_name(usb2));
+			return false;
+		}
+		pci_info(ap->nhi_pdev,
+			 "USB 2 device %s in a port, resetting the ports after the wake\n",
+			 dev_name(usb2));
+		WRITE_ONCE(apple_ports_reset, true);
+		WRITE_ONCE(apple_ports_reset_due, true);
+		break;
+	}
 	apple_set_syscore(&root->dev, &on);
 	WRITE_ONCE(ap->s3off, true);
 	pci_info(ap->nhi_pdev, "staying off over the suspend\n");
@@ -609,6 +905,16 @@ static void apple_release_work(struct work_struct *work)
 		mod_delayed_work(system_dfl_wq, &ap->off_work,
 				 msecs_to_jiffies(APPLE_OFF_DELAY_MS));
 	}
+}
+
+static void apple_resume_work(struct work_struct *work)
+{
+	struct tb_apple *ap = container_of(to_delayed_work(work),
+					   struct tb_apple, resume_work);
+
+	/* Not while the ports are still held in reset */
+	flush_work(&apple_ports_work);
+	queue_work(system_dfl_wq, &ap->wake_work);
 }
 
 static void apple_wake_work(struct work_struct *work)
@@ -799,9 +1105,20 @@ void tb_apple_suspend_noirq(struct tb *tb)
 static void apple_pm_done(struct tb_apple *ap)
 {
 	struct pci_dev *root = pcie_find_root_port(ap->nhi_pdev);
+	unsigned int delay = READ_ONCE(apple_wake_ms);
 	bool on = false;
 	bool s3off;
 
+	if (READ_ONCE(apple_ports_reset)) {
+		delay = max(delay, APPLE_RESET_WAIT_MS);
+		/* The ports' own plug notifies must not power it up early */
+		WRITE_ONCE(ap->quiet_until, jiffies + msecs_to_jiffies(delay));
+		/* The notifiers are called one after the other */
+		if (READ_ONCE(apple_ports_reset_due)) {
+			WRITE_ONCE(apple_ports_reset_due, false);
+			queue_work(system_dfl_wq, &apple_ports_work);
+		}
+	}
 	scoped_guard(mutex, &ap->lock) {
 		s3off = ap->s3off;
 		if (s3off)
@@ -816,7 +1133,8 @@ static void apple_pm_done(struct tb_apple *ap)
 		 * chain as after a plug; the idle power off cuts it again.
 		 */
 		pci_dbg(ap->nhi_pdev, "back from the suspend\n");
-		queue_work(system_dfl_wq, &ap->wake_work);
+		mod_delayed_work(system_dfl_wq, &ap->resume_work,
+				 msecs_to_jiffies(delay));
 		return;
 	}
 	if (ap->pm_held) {
@@ -838,6 +1156,8 @@ static int apple_pm_notify(struct notifier_block *nb, unsigned long action,
 
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
+		/* Every controller's notifier runs before the first prepare */
+		WRITE_ONCE(apple_ports_reset, false);
 		scoped_guard(mutex, &ap->lock) {
 			WRITE_ONCE(ap->sleeping, true);
 			off = ap->off;
@@ -881,6 +1201,17 @@ static struct pci_dev *apple_find_xhci(struct pci_dev *nhi)
 	return NULL;
 }
 
+/* The chipset's xHCI: on the root bus, not behind a root port */
+static struct pci_dev *apple_find_pch_xhci(void)
+{
+	struct pci_dev *pdev = NULL;
+
+	while ((pdev = pci_get_class(PCI_CLASS_SERIAL_USB_XHCI, pdev)))
+		if (pci_is_root_bus(pdev->bus))
+			return pdev;	/* with a reference */
+	return NULL;
+}
+
 /**
  * tb_apple_probe() - Set up power off for an Alpine Ridge on a Mac
  * @nhi: the NHI, before nhi_probe()
@@ -921,11 +1252,13 @@ bool tb_apple_probe(struct tb_nhi *nhi, struct pci_dev *pdev)
 	ap->nhi = nhi;
 	ap->nhi_pdev = pdev;
 	ap->xhci = xhci;
+	ap->pch_xhci = apple_find_pch_xhci();
 	/* apple_find_xhci() found both */
 	ap->ups = pci_upstream_bridge(pci_upstream_bridge(pdev));
 	apple_bridges_domain(ap, true);
 	mutex_init(&ap->lock);
 	INIT_WORK(&ap->wake_work, apple_wake_work);
+	INIT_DELAYED_WORK(&ap->resume_work, apple_resume_work);
 	INIT_DELAYED_WORK(&ap->release_work, apple_release_work);
 	INIT_DELAYED_WORK(&ap->off_work, apple_off_work);
 	ap->pm_nb.notifier_call = apple_pm_notify;
@@ -987,10 +1320,13 @@ void tb_apple_remove(struct tb_nhi *nhi)
 	/* Keeps the xHCI's downstream port, and its callbacks, resumed */
 	xhci = ap->xhci;
 	pm_runtime_get_sync(&xhci->dev);
-	WRITE_ONCE(ap->removing, true);
+	scoped_guard(mutex, &apple_list_lock)
+		WRITE_ONCE(ap->removing, true);
 	if (ap->notify)
 		acpi_remove_notify_handler(ACPI_HANDLE(&ap->nhi_pdev->dev),
 					   ACPI_SYSTEM_NOTIFY, apple_notify);
+	flush_work(&apple_ports_work);
+	cancel_delayed_work_sync(&ap->resume_work);
 	cancel_work_sync(&ap->wake_work);
 	cancel_delayed_work_sync(&ap->off_work);
 	cancel_delayed_work_sync(&ap->release_work);
@@ -1013,6 +1349,7 @@ void tb_apple_remove(struct tb_nhi *nhi)
 	apple_bridges_domain(ap, false);
 	/* Queued by a bridge's suspend before it saw ap->removing */
 	cancel_delayed_work_sync(&ap->off_work);
+	pci_dev_put(ap->pch_xhci);
 	kfree(ap);
 	pm_runtime_put(&xhci->dev);
 	pci_dev_put(xhci);

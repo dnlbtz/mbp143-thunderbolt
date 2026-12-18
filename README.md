@@ -38,6 +38,14 @@ driver plus these additions:
   in and with a USB 3 stick on either side, both controllers and the
   stick back each time. Other parts of this machine still need work
   for S3 (see "Open").
+- A controller comes back after a suspend to RAM also with a USB 2
+  device (a mouse receiver, a Wi-Fi stick) in one of its ports. Such a
+  device runs on the chipset's own USB controller, so the controller of
+  its port is switched off while it is in, and with version 1.0.1 that
+  controller was gone after the wake until the next restart. Now it is
+  switched on just before the suspend; `apple_usb2_suspend` (see "The
+  parameters") offers two other ways. Tested on one MacBookPro14,3 with
+  kernel 7.3.7 and a USB 2 Wi-Fi stick: 7 of 7 suspends.
 - A controller that is switched off stays off during a suspend to RAM.
   Switching it on just before the suspend made the machine wake by
   itself after 3 to 9 s if it had been awake for more than about 80
@@ -367,6 +375,7 @@ In `/sys/module/thunderbolt/parameters/`, set at boot with
 |---|---|---|
 | `apple_rtd3` | `-1` | switch off idle Alpine Ridge controllers: `-1` on the MacBookPro14,3 only, `1` on every Mac whose firmware has `RTPC`, `0` never; read when the driver loads |
 | `apple_hold_ms` | `5000` | how long the xHCI is held resumed after a plug, in milliseconds; writable |
+| `apple_usb2_suspend` | `2` | a USB 2 device (a mouse receiver, a Wi-Fi stick) in a port of a switched-off controller, over a suspend to RAM: `0` nothing, the controller is gone until the next restart; `1` the controller stays on while the device is in, about 1.7 W; `2` the controller is switched on just before the suspend; `3` the USB-C port controllers are reset right after the wake and the controller is switched on 2 s later, on the MacBookPro14,3 and if the other controller goes into the suspend switched off too, otherwise as `1`; writable |
 | `apple_ts3plus_ms` | `500` | approve a CalDigit TS3 Plus no sooner than this after it appeared, in milliseconds; `0` approves it at once; writable, for the next plug |
 
 ## Other Macs
