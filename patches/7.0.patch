@@ -61,6 +61,13 @@ RTPC, 0 never):
   Alpine Ridge when suspending" (v3): without it, he found, the
   upstream link stays down after the resume when a device is
   connected.
+- Keep the controllers over a suspend to idle. They keep their power
+  there, and the sleep bit of the host router's link controllers takes
+  them off the bus, with or without a device connected, until the next
+  restart. So that bit is not set for the host router in suspend to
+  idle: Angel Lindo's patch "linux-omarchy: keep TB3 host router awake
+  in s2idle", unchanged,
+  https://github.com/angellindo/omarchy-pkgs/commit/b88f7ed6af
 - Approve a CalDigit TS3 Plus no sooner than apple_ts3plus_ms (500, 0
   for at once) after it appears. The approval starts the dock's USB
   controllers; started 0.41 to 0.47 s after the dock appears, which is
@@ -86,10 +93,10 @@ kernel series.
  drivers/thunderbolt/Makefile |  2 +-
  drivers/thunderbolt/nhi.c    | 36 +++++++++++++++++++++++++++++++-----
  drivers/thunderbolt/quirks.c |  3 +++
- drivers/thunderbolt/switch.c |  6 ++++++
+ drivers/thunderbolt/switch.c | 30 +++++++++++++++++++++++++++---
  drivers/thunderbolt/tb.c     | 30 ++++++++++++++++++++++++++----
  drivers/thunderbolt/tb.h     | 26 ++++++++++++++++++++++++++
- 6 files changed, 93 insertions(+), 10 deletions(-)
+ 6 files changed, 114 insertions(+), 13 deletions(-)
 
 diff --git a/drivers/thunderbolt/Makefile b/drivers/thunderbolt/Makefile
 index b44b32d..5f2f373 100644
@@ -202,10 +209,18 @@ index 520afeb..3511648 100644
  	 * Intel Goshen Ridge NVM 27 and before report wrong number of
  	 * DP buffers.
 diff --git a/drivers/thunderbolt/switch.c b/drivers/thunderbolt/switch.c
-index 0dce20b..1792cb6 100644
+index 0dce20b..57445e6 100644
 --- a/drivers/thunderbolt/switch.c
 +++ b/drivers/thunderbolt/switch.c
-@@ -1902,6 +1902,12 @@ static ssize_t authorized_store(struct device *dev,
+@@ -16,6 +16,7 @@
+ #include <linux/sizes.h>
+ #include <linux/slab.h>
+ #include <linux/string_helpers.h>
++#include <linux/suspend.h>
+ 
+ #include "tb.h"
+ 
+@@ -1902,6 +1903,12 @@ static ssize_t authorized_store(struct device *dev,
  	if (val > 2)
  		return -EINVAL;
  
@@ -218,6 +233,37 @@ index 0dce20b..1792cb6 100644
  	pm_runtime_get_sync(&sw->dev);
  	ret = tb_switch_set_authorized(sw, val);
  	pm_runtime_mark_last_busy(&sw->dev);
+@@ -3667,10 +3674,27 @@ void tb_switch_suspend(struct tb_switch *sw, bool runtime)
+ 
+ 	tb_switch_set_wake(sw, flags, runtime);
+ 
+-	if (tb_switch_is_usb4(sw))
++	if (tb_switch_is_usb4(sw)) {
+ 		usb4_switch_set_sleep(sw);
+-	else
+-		tb_lc_set_sleep(sw);
++		return;
++	}
++
++	/*
++	 * The LC sleep bit prepares a Thunderbolt 3 router for power
++	 * removal. In suspend-to-idle the host router stays powered. On
++	 * Alpine Ridge hosts (MacBookPro14,3) setting the bit there
++	 * makes the router stop answering: its PCIe downstream ports are
++	 * already inaccessible before they reach D3hot, and every
++	 * tb_cfg access on resume fails with -ESHUTDOWN. Leave the host
++	 * router awake for suspend-to-idle only.
++	 */
++	if (!runtime && !tb_route(sw) &&
++	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
++		tb_sw_dbg(sw, "suspend-to-idle, not setting LC sleep\n");
++		return;
++	}
++
++	tb_lc_set_sleep(sw);
+ }
+ 
+ /**
 diff --git a/drivers/thunderbolt/tb.c b/drivers/thunderbolt/tb.c
 index 7bdc1e6..c230cc4 100644
 --- a/drivers/thunderbolt/tb.c

@@ -46,6 +46,13 @@ driver plus these additions:
   switched on just before the suspend; `apple_usb2_suspend` (see "The
   parameters") offers two other ways. Tested on one MacBookPro14,3 with
   kernel 7.3.7 and a USB 2 Wi-Fi stick: 7 of 7 suspends.
+- Both controllers come back after a suspend to idle (s2idle). With
+  version 1.0.1, and with the kernel's own driver, both are gone after
+  the wake until the next restart, also with nothing plugged in. The fix
+  is by Angel Lindo (@angellindo),
+  https://github.com/angellindo/omarchy-pkgs/commit/b88f7ed6af. Tested
+  on one MacBookPro14,3 with kernel 7.3.7: suspends to idle of 60, 120
+  and 300 s, with a USB 3 Ethernet adapter in and with nothing in.
 - A controller that is switched off stays off during a suspend to RAM.
   Switching it on just before the suspend made the machine wake by
   itself after 3 to 9 s if it had been awake for more than about 80
