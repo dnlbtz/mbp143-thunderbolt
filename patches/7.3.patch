@@ -53,14 +53,15 @@ RTPC, 0 never):
   off the bus before the PCI core saves the config space of its PCIe
   switch ports: saved then it reads all ones, and after the resume the
   ports have bus numbers ff and the devices below them are gone, also
-  with nothing connected. So the ports save their config space in
-  their suspend_late. And before the host router sleeps, while the
-  control channel still runs, clear bit 26 of the plug events register
-  CS_20 and call SXFP(0) under the NHI, from Francisco Beltran
-  Millalen's patch "thunderbolt: Call SXFP() on Apple systems with
-  Alpine Ridge when suspending" (v3): without it, he found, the
-  upstream link stays down after the resume when a device is
-  connected.
+  with nothing connected. So the ports save their config space in their
+  suspend_late, after Andrew Clunis's tb_ar_shim for the MacBookPro14,1
+  (https://github.com/orospakr/linux-apple-alpine-ridge-suspend). And
+  before the host router sleeps, while the control channel still runs,
+  clear bit 26 of the plug events register CS_20 and call SXFP(0) under
+  the NHI, from Francisco Beltran Millalen's patch "thunderbolt: Call
+  SXFP() on Apple systems with Alpine Ridge when suspending" (v3):
+  without it, he found, the upstream link stays down after the resume
+  when a device is connected.
 - Keep the controllers over a suspend to idle. They keep their power
   there, and the sleep bit of the host router's link controllers takes
   them off the bus, with or without a device connected, until the next

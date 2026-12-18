@@ -344,7 +344,10 @@ nothing in Linux does.
   its PCIe switch before the PCI core saves the switch ports' config
   space. Saved then it would read all ones, and after the resume the
   ports would have bus numbers `ff` and lose the devices below them. So
-  the switch ports save it a step earlier, in their `suspend_late`. And
+  the switch ports save it a step earlier, in their `suspend_late`,
+  after Andrew Clunis's (@orospakr) `tb_ar_shim` for the
+  MacBookPro14,1,
+  https://github.com/orospakr/linux-apple-alpine-ridge-suspend. And
   before the host router sleeps, the driver clears bit 26 of the plug
   events register `CS_20` and calls the firmware's `SXFP(0)` under the
   NHI, from Francisco Beltrán Millalén's patch "thunderbolt: Call SXFP()
@@ -372,6 +375,12 @@ Earlier work: Lukas Wunner's series "Runtime PM for Thunderbolt on Macs"
 and a wake GPE. Its PCI patches are in the kernel, its power-off part is
 not, and it does not cover Alpine Ridge, whose firmware has `RTPC`
 instead.
+
+Andrew Clunis's `linux-apple-alpine-ridge-suspend` (2026, for the
+MacBookPro14,1) found the fault in suspend to RAM and fixed it by
+saving the config space of the controller's PCIe switch early, through
+a PM domain of its own; this driver's fix for suspend to RAM follows
+it.
 
 ## The parameters
 
@@ -434,6 +443,21 @@ Some setups for this machine remove the Thunderbolt controllers from PCI
 in a hook before hibernation. That does not go with this driver: the
 removal and a switch-on deadlocked in `acpiphp`. Remove that part of the
 hook; with this driver hibernation works without it.
+
+### tb-ar-shim is installed too
+
+`tb_ar_shim` (package `tb-ar-shim-dkms`, from
+https://github.com/orospakr/linux-apple-alpine-ridge-suspend) makes
+suspend work on these Macs with the kernel's own Thunderbolt driver.
+It puts a PM domain of its own on the controller's PCIe upstream port,
+and so does this driver; a device can have only one. With both
+installed, one of the two loses the port, depending on which loads
+first, and its part fails: suspend, or switching the controller off.
+Not tried; it follows from both modules' code. This driver does what
+`tb_ar_shim` does for suspend, so remove `tb_ar_shim`:
+
+    sudo pacman -R tb-ar-shim-dkms                        # Arch/CachyOS, Omarchy
+    sudo ./install.sh uninstall                           # elsewhere, in its repository
 
 ### Switch it off
 

@@ -846,7 +846,8 @@ static int apple_bridge_prepare(struct device *dev)
  * on resume it gives them bus numbers ff and the devices below are
  * lost. Save it here, while the controller answers; the PCI core then
  * keeps it and leaves the port in D0. Not the root port, which keeps
- * its power.
+ * its power. After Andrew Clunis's tb_ar_shim for the
+ * MacBookPro14,1, https://github.com/orospakr/linux-apple-alpine-ridge-suspend
  */
 static int apple_bridge_suspend_late(struct device *dev)
 {
