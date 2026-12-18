@@ -1,15 +1,21 @@
 #!/bin/sh
-# reloadDriver -- load the Thunderbolt driver the system has now, right
-# after mbp143-thunderbolt-dkms was installed, upgraded or removed, so
-# that no restart is needed. Run as root by the packages: pacman's hooks
-# 72-mbp143-thunderbolt-*.hook (after DKMS has built or removed the
-# driver), the deb's postinst and prerm.
+# reloadDriver -- load the Thunderbolt driver and apple_t1_sleep the
+# system has now, right after mbp143-thunderbolt-dkms was installed,
+# upgraded or removed, so that no restart is needed. Run as root by the
+# packages: pacman's hooks 72-mbp143-thunderbolt-*.hook (after DKMS has
+# built or removed the driver), the deb's postinst and prerm.
 #
 # Does nothing when the driver is not loaded: its next load takes the
 # new one. Does not reload, and says so, while a Thunderbolt device or
 # another computer is connected: a reload disconnects it.
 
 p=mbp143-thunderbolt-dkms
+
+# apple_t1_sleep: the one DKMS has built in place of a loaded one, none
+# once DKMS has removed it. It loads only on the MacBookPro14,3.
+grep -q '^apple_t1_sleep ' /proc/modules && rmmod apple_t1_sleep
+modprobe -q apple_t1_sleep 2>/dev/null
+
 grep -q '^thunderbolt ' /proc/modules || exit 0
 
 # Connected devices are <domain>-<route> with a route other than 0;

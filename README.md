@@ -1,8 +1,10 @@
 # mbp143-thunderbolt
 
-Thunderbolt power saving for the 15" MacBook Pro of 2017
-(MacBookPro14,3) on Linux, with packages for Arch/CachyOS and for
-Ubuntu.
+Thunderbolt power saving and a working suspend for the 15" MacBook Pro
+of 2017 (MacBookPro14,3) on Linux, with packages for Arch/CachyOS and
+for Ubuntu. The package has two kernel modules: a Thunderbolt driver
+that switches idle Thunderbolt controllers off, and `apple_t1_sleep`,
+which tells the machine's T1 chip of every suspend to RAM (S3).
 
 The machine has two Thunderbolt 3 controllers (Intel Alpine Ridge): one
 for the two USB-C ports on the left, one for the two on the right. Each
@@ -31,33 +33,32 @@ driver plus these additions:
   this driver the stick, plugged four times into a switched-off
   controller, was up about 1.5 s after each plug: the driver wakes the
   USB controller on every plug.
-- Both controllers come back after a suspend to RAM (S3). With the
-  kernel's own driver both are gone after the resume, also with nothing
-  plugged in, and resuming takes about 100 s longer. Tested on one
-  MacBookPro14,3 with kernel 7.3.7: four suspends, with nothing plugged
-  in and with a USB 3 stick on either side, both controllers and the
-  stick back each time. Other parts of this machine still need work
-  for S3 (see "Open").
-- A controller comes back after a suspend to RAM also with a USB 2
-  device (a mouse receiver, a Wi-Fi stick) in one of its ports. Such a
-  device runs on the chipset's own USB controller, so the controller of
-  its port is switched off while it is in, and with version 1.0.1 that
-  controller was gone after the wake until the next restart. Now it is
-  switched on just before the suspend; `apple_usb2_suspend` (see "The
-  parameters") offers two other ways. Tested on one MacBookPro14,3 with
-  kernel 7.3.7 and a USB 2 Wi-Fi stick: 7 of 7 suspends.
+- Both controllers come back after S3. With the kernel's own driver both
+  are gone after the resume, also with nothing plugged in, and resuming
+  takes about 100 s longer. Tested on one MacBookPro14,3 with kernel
+  7.3.7: four S3 cycles, with nothing plugged in and with a USB 3 stick
+  on either side, both controllers and the stick back each time. Other
+  parts of this machine still need work for S3 (see "Open").
+- A controller comes back after S3 also with a USB 2 device (a mouse
+  receiver, a Wi-Fi stick) in one of its ports. Such a device runs on
+  the chipset's own USB controller, so the controller of its port is
+  switched off while it is in, and with version 1.0.1 that controller
+  was gone after the wake until the next restart. Now it is switched on
+  just before S3; `apple_usb2_suspend` (see "The parameters") offers two
+  other ways. Tested on one MacBookPro14,3 with kernel 7.3.7 and a USB 2
+  Wi-Fi stick: 7 of 7 S3 cycles.
 - Both controllers come back after a suspend to idle (s2idle). With
   version 1.0.1, and with the kernel's own driver, both are gone after
   the wake until the next restart, also with nothing plugged in. The fix
   is by Angel Lindo (@angellindo),
   https://github.com/angellindo/omarchy-pkgs/commit/b88f7ed6af. Tested
-  on one MacBookPro14,3 with kernel 7.3.7: suspends to idle of 60, 120
-  and 300 s, with a USB 3 Ethernet adapter in and with nothing in.
-- A controller that is switched off stays off during a suspend to RAM.
-  Switching it on just before the suspend made the machine wake by
-  itself after 3 to 9 s if it had been awake for more than about 80
-  minutes. Tested on the same machine: after 95 minutes awake, a suspend
-  of 8 h and one of 1 h, each up to the alarm set for it.
+  on one MacBookPro14,3 with kernel 7.3.7: s2idle of 60, 120 and 300 s,
+  with a USB 3 Ethernet adapter in and with nothing in.
+- A controller that is switched off stays off during S3. Switching it on
+  just before S3 made the machine wake by itself after 3 to 9 s if it
+  had been awake for more than about 80 minutes. Tested on the same
+  machine: after 95 minutes awake, an S3 of 8 h and one of 1 h, each up
+  to the alarm set for it.
 - The card reader of a CalDigit TS3 Plus dock works also when the dock
   is plugged into a switched-off controller. Approved as soon as it
   appears, the dock then loses its card reader until the next plug; the
@@ -65,6 +66,28 @@ driver plus these additions:
   off (`apple_ts3plus_ms`, see "The parameters").
 - It does all this on the MacBookPro14,3 only. On any other computer the
   driver behaves like the kernel's own.
+
+The T1 chip runs the Touch Bar, Touch ID, the FaceTime camera and the
+ambient light sensor. macOS tells it before every S3 that the machine
+goes to sleep, and after the wake that it is awake again, through the
+method `SOCW` of the firmware's T1 device (`APP7777`); Linux does
+neither. `apple_t1_sleep` is a driver for that device and does it for
+every S3, whichever way it is started:
+
+- The Touch Bar comes back after S3. Without the module it stays dark.
+- S3 with the charger in lasts until the machine is woken. Without the
+  module, S3 cycles after the first one often end by themselves 3 to 4 s
+  after falling asleep. Tested on one MacBookPro14,3 with kernel 7.3.7,
+  the charger in and the Wi-Fi driver loaded, as on a normal system: 4
+  of 5 S3 cycles ended early without the module, 0 of 15 with it.
+- Not for s2idle or hibernation: whether the T1 wants it there is not
+  known.
+- It works only on the MacBookPro14,3, the one model it was tested on.
+  The other Macs with a T1 have the same device.
+
+Ronald Tschalär's driver for the T1 (2019, revived by Aditya Garg in
+2023, not merged) sends the same two calls in its suspend and resume. It
+was found only shortly before this release.
 
 Wi-Fi and sound on the same machine:
 [mbp143-wifi](https://github.com/dnlbtz/mbp143-wifi),
@@ -103,19 +126,22 @@ Tested with: the Arch package on two MacBookPro14,3 under CachyOS
 (kernel 7.3.6), in daily use since 2026-12-01. Switch-ons of both
 controllers, 21 of them 0 to 2 s after a switch-off; a USB 3 stick and a
 USB Ethernet adapter plugged into each side while it was off; the driver
-loaded a second time; hibernation with both controllers off; with
-kernel 7.3.7, suspend to RAM as above, and a Thunderbolt 3 dock
-(CalDigit TS3 Plus) with a monitor on its second Thunderbolt port,
-plugged into a switched-off controller: the dock's USB controllers,
-network port, card reader and sound and the monitor came up, the
-controller switched off about 30 s after the unplug, and the dock was
-back after a suspend to RAM. The same monitor on a USB-C to HDMI
-adapter, plugged straight into a switched-off controller, had its
-picture after 1.5 s. The Ubuntu package on a MacBookPro14,3 under
-Kubuntu 26.04 (kernel 7.0.0-43): both controllers taken, one switched
-off 34 s after the install, the other kept on by a USB-C hub plugged
-into its side. Its build, install and removal on Ubuntu 26.04 with
-kernels 7.0.0-30, 7.0.0-43 and 7.0.0-44.
+loaded a second time; hibernation with both controllers off; with kernel
+7.3.7, S3 as above, and a Thunderbolt 3 dock (CalDigit TS3 Plus) with a
+monitor on its second Thunderbolt port, plugged into a switched-off
+controller: the dock's USB controllers, network port, card reader and
+sound and the monitor came up, the controller switched off about 30 s
+after the unplug, and the dock was back after S3. The same monitor on a
+USB-C to HDMI adapter, plugged straight into a switched-off controller,
+had its picture after 1.5 s. The Ubuntu package on a MacBookPro14,3
+under Kubuntu 26.04 (kernel 7.0.0-43): both controllers taken, one
+switched off 34 s after the install, the other kept on by a USB-C hub
+plugged into its side. Its build, install and removal on Ubuntu 26.04
+with kernels 7.0.0-30, 7.0.0-43 and 7.0.0-44. Version 1.1.0 with kernel
+7.3.7: on one MacBookPro14,3 under CachyOS, two S3 cycles with a USB 2
+Wi-Fi stick in and one s2idle, both controllers back each time; the
+Ubuntu package installed over 1.0.1 on Ubuntu 26.04, both modules built
+for 7.0.0-43 and 7.0.0-44, and removed.
 
 ## Install
 
@@ -162,6 +188,16 @@ MacBookPro14,3. Each plug into a switched-off controller adds a line
 "powering the controller on", and "powering the controller off" about
 20 s after the unplug.
 
+    $ ls /sys/bus/platform/drivers/apple_t1_sleep/
+    APP7777:00  bind  module  uevent  unbind
+
+`APP7777:00` is the T1's device, taken by the driver. It logs nothing
+while it works, only when a call fails. To see the calls at every S3,
+`SOCW(0)` before it and `SOCW(1)` after the wake:
+
+    echo 'module apple_t1_sleep +p' | sudo tee /sys/kernel/debug/dynamic_debug/control
+    journalctl -k -b -o cat | grep SOCW
+
 ## Kernel updates
 
 DKMS builds the driver again for every new kernel. The driver differs
@@ -184,10 +220,11 @@ per series, for 7.0 and 7.3 so far:
       the one of linux-source-7.0.0 7.0.0-43.43, whose driver would not
       fit it
 
-- A kernel of a new series (7.4) gets no build, with a line of the
-  same kind, and runs with its own driver, controllers powered, until a
+- A kernel of a new series (7.4) gets no build, with a line of the same
+  kind, and runs with its own driver, controllers powered, until a
   release of this package adds the series.
 
+A kernel without the Thunderbolt driver also gets no `apple_t1_sleep`.
 Nothing else changes in any of these cases.
 
 ## What changes on the machine
@@ -198,18 +235,21 @@ Nothing else changes in any of these cases.
   uses where the distribution has no kernel source package (Arch,
   CachyOS).
 - DKMS puts the built driver at
-  `/lib/modules/<kernel>/updates/dkms/thunderbolt.ko*`. The kernel's
-  own `kernel/drivers/thunderbolt/thunderbolt.ko*` it moves to
+  `/lib/modules/<kernel>/updates/dkms/thunderbolt.ko*`. The kernel's own
+  `kernel/drivers/thunderbolt/thunderbolt.ko*` it moves to
   `/var/lib/dkms/mbp143-thunderbolt/original_module/<kernel>/<arch>/`
   and puts back when the package is removed; until then the package
-  manager's check of the kernel package (`pacman -Qkk`, `dpkg
-  --verify`) reports that file as missing. The initramfs is rebuilt
-  with the new driver.
-- `/usr/lib/mbp143-thunderbolt/reloadDriver` reloads the driver after
-  an install, an upgrade or a removal (see "Install"). On Arch and
-  CachyOS two pacman hooks in `/usr/share/libalpm/hooks` run it, after
-  DKMS has built the driver and before DKMS removes it; on Ubuntu the
-  package's own scripts do.
+  manager's check of the kernel package (`pacman -Qkk`, `dpkg --verify`)
+  reports that file as missing. The initramfs is rebuilt with the new
+  driver.
+- `apple_t1_sleep.ko*` goes beside it. The kernel loads it at boot on
+  every Mac with a T1, by the firmware's T1 device, and it takes that
+  device on the MacBookPro14,3 only.
+- `/usr/lib/mbp143-thunderbolt/reloadDriver` reloads the driver and
+  loads or unloads `apple_t1_sleep` after an install, an upgrade or a
+  removal (see "Install"). On Arch and CachyOS two pacman hooks in
+  `/usr/share/libalpm/hooks` run it, after DKMS has built the driver and
+  before DKMS removes it; on Ubuntu the package's own scripts do.
 - Nothing else: no service, no configuration file, no change to the
   kernel command line.
 
@@ -217,10 +257,11 @@ Nothing else changes in any of these cases.
 
 | part | what it does |
 |---|---|
-| `drivers/thunderbolt/apple.c` | the power-off, the suspend to RAM and the wait for the TS3 Plus, a new file of the kernel's Thunderbolt driver; the same for every kernel series |
+| `drivers/thunderbolt/apple.c` | the power-off, S3 and the wait for the TS3 Plus, a new file of the kernel's Thunderbolt driver; the same for every kernel series |
+| `drivers/platform/x86/apple_t1_sleep.c` | the driver that tells the T1 of every S3: it takes the firmware's T1 device `APP7777` and calls its `SOCW` with 0 before each S3 and 1 after the wake; the same for every kernel series |
 | `patches/7.3.patch` | the hooks that call it, for kernel 7.3 (mainline 7.3.6, which CachyOS's 7.3.6-1 uses unchanged): `pci.c`, `quirks.c`, `switch.c`, `tb.c`, `tb.h`, `Makefile`; with a description at the top |
 | `patches/7.0.patch` | the same hooks for kernel 7.0 (Ubuntu 26.04's 7.0.0-44): in `nhi.c` instead of `pci.c`, which 7.0 does not have |
-| `dkms.conf`, `packaging/dkms/dkmsPrepare` | the DKMS build: the kernel's own `drivers/thunderbolt`, `apple.c` added, the patch of the kernel's series applied; on Ubuntu from `linux-source`, elsewhere from the copy below. A kernel it does not fit (a series without a patch, another `thunderbolt.h`) is skipped with one line and keeps its own driver |
+| `dkms.conf`, `Kbuild`, `packaging/dkms/dkmsPrepare` | the DKMS build of both modules: the kernel's own `drivers/thunderbolt`, `apple.c` added, the patch of the kernel's series applied; on Ubuntu from `linux-source`, elsewhere from the copy below. A kernel it does not fit (a series without a patch, another `thunderbolt.h`) is skipped with one line and keeps its own driver |
 | `packaging/dkms/kernel/7.3.6` | mainline 7.3.6's `drivers/thunderbolt` and `include/linux/thunderbolt.h`, for distributions without a kernel source package; a kernel whose `thunderbolt.h` differs is refused |
 | `packaging/dkms/vendorKernel` | adds such a copy for another kernel version, from kernel.org |
 | `packaging/reloadDriver` | reloads the Thunderbolt driver after the package is installed, upgraded or removed, unless a Thunderbolt device is connected |
@@ -242,8 +283,8 @@ same with other GPIOs; `acpidump` and `iasl -d` give the whole of it):
 Name (RTBT, One)    // Thunderbolt flag, set only by NHI0.RTPC
 Name (RUSB, One)    // USB flag, set only by XHC2.RTPC
 
-NHI0.RTPC (Arg0)  { If (OSDW ()) { If (Arg0 <= One) { RTBT = Arg0 } } }
-XHC2.RTPC (Arg0)  { If (OSDW ()) { If (Arg0 <= One) { RUSB = Arg0 } } }
+NHI0.RTPC (Arg0) { If (OSDW ()) { If (Arg0 <= One) { RTBT = Arg0 } } }
+XHC2.RTPC (Arg0) { If (OSDW ()) { If (Arg0 <= One) { RUSB = Arg0 } } }
 
 DSB0.PCDA ()      // _PS3 of the NHI's downstream port
     If (!RTBT) { <link down>; GNHI = Zero; UGIO () }
@@ -326,27 +367,26 @@ nothing in Linux does.
   (also at power off) switches it on. For a power off the firmware's
   `_PTS` reads both controllers, and a read of a controller without
   power resets the machine.
-- **Suspend to RAM with the controller off.** It stays off. Linux would
-  switch it on to suspend its devices; so for this suspend the driver
-  marks the root port and every device below it as `syscore` devices,
-  whose suspend and resume callbacks the kernel does not call. It does
-  so in the root port's `prepare`, when user space is frozen and can no
-  longer switch the controller on with a config space read; one that
-  has been switched on that way shortly before goes through the suspend
-  described next. The firmware switches the controller on at the wake;
-  the driver then resumes it as after a plug, so that a device plugged
-  in meanwhile is seen, and switches it off again when it is idle. The
-  firmware does not report the unplug of a USB device that was plugged
-  in during the sleep; so the driver also starts the switch-off when
-  the xHCI has suspended, which it does after every unplug.
-- **Suspend to RAM with the controller on.** The NHI's suspend puts the
-  link controllers to sleep, and the controller drops off the bus with
-  its PCIe switch before the PCI core saves the switch ports' config
-  space. Saved then it would read all ones, and after the resume the
-  ports would have bus numbers `ff` and lose the devices below them. So
-  the switch ports save it a step earlier, in their `suspend_late`,
-  after Andrew Clunis's (@orospakr) `tb_ar_shim` for the
-  MacBookPro14,1,
+- **S3 with the controller off.** It stays off. Linux would switch it on
+  to suspend its devices; so for this S3 the driver marks the root port
+  and every device below it as `syscore` devices, whose suspend and
+  resume callbacks the kernel does not call. It does so in the root
+  port's `prepare`, when user space is frozen and can no longer switch
+  the controller on with a config space read; one that has been switched
+  on that way shortly before goes through the S3 described next. The
+  firmware switches the controller on at the wake; the driver then
+  resumes it as after a plug, so that a device plugged in meanwhile is
+  seen, and switches it off again when it is idle. The firmware does not
+  report the unplug of a USB device that was plugged in during the
+  sleep; so the driver also starts the switch-off when the xHCI has
+  suspended, which it does after every unplug.
+- **S3 with the controller on.** The NHI's suspend puts the link
+  controllers to sleep, and the controller drops off the bus with its
+  PCIe switch before the PCI core saves the switch ports' config space.
+  Saved then it would read all ones, and after the resume the ports
+  would have bus numbers `ff` and lose the devices below them. So the
+  switch ports save it a step earlier, in their `suspend_late`, after
+  Andrew Clunis's (@orospakr) `tb_ar_shim` for the MacBookPro14,1,
   https://github.com/orospakr/linux-apple-alpine-ridge-suspend. And
   before the host router sleeps, the driver clears bit 26 of the plug
   events register `CS_20` and calls the firmware's `SXFP(0)` under the
@@ -377,10 +417,9 @@ not, and it does not cover Alpine Ridge, whose firmware has `RTPC`
 instead.
 
 Andrew Clunis's `linux-apple-alpine-ridge-suspend` (2026, for the
-MacBookPro14,1) found the fault in suspend to RAM and fixed it by
-saving the config space of the controller's PCIe switch early, through
-a PM domain of its own; this driver's fix for suspend to RAM follows
-it.
+MacBookPro14,1) found the fault in S3 and fixed it by saving the config
+space of the controller's PCIe switch early, through a PM domain of its
+own; this driver's fix for S3 follows it.
 
 ## The parameters
 
@@ -391,7 +430,7 @@ In `/sys/module/thunderbolt/parameters/`, set at boot with
 |---|---|---|
 | `apple_rtd3` | `-1` | switch off idle Alpine Ridge controllers: `-1` on the MacBookPro14,3 only, `1` on every Mac whose firmware has `RTPC`, `0` never; read when the driver loads |
 | `apple_hold_ms` | `5000` | how long the xHCI is held resumed after a plug, in milliseconds; writable |
-| `apple_usb2_suspend` | `2` | a USB 2 device (a mouse receiver, a Wi-Fi stick) in a port of a switched-off controller, over a suspend to RAM: `0` nothing, the controller is gone until the next restart; `1` the controller stays on while the device is in, about 1.7 W; `2` the controller is switched on just before the suspend; `3` the USB-C port controllers are reset right after the wake and the controller is switched on 2 s later, on the MacBookPro14,3 and if the other controller goes into the suspend switched off too, otherwise as `1`; writable |
+| `apple_usb2_suspend` | `2` | a USB 2 device (a mouse receiver, a Wi-Fi stick) in a port of a switched-off controller, over S3: `0` nothing, the controller is gone until the next restart; `1` the controller stays on while the device is in, about 1.7 W; `2` the controller is switched on just before S3; `3` the USB-C port controllers are reset right after the wake and the controller is switched on 2 s later, on the MacBookPro14,3 and if the other controller goes into S3 switched off too, otherwise as `1`; writable |
 | `apple_ts3plus_ms` | `500` | approve a CalDigit TS3 Plus no sooner than this after it appeared, in milliseconds; `0` approves it at once; writable, for the next plug |
 
 ## Other Macs
@@ -404,14 +443,13 @@ machine was powered off and a machine reset; another firmware may differ
 in what the driver relies on. Watch the kernel log as under "Check that
 it works", plug a USB device into each side while it is switched off,
 and report what you saw in an issue at
-https://github.com/dnlbtz/mbp143-thunderbolt/issues, with the model,
-the kernel version and the kernel's Thunderbolt lines.
+https://github.com/dnlbtz/mbp143-thunderbolt/issues, with the model, the
+kernel version and the kernel's Thunderbolt lines.
 
 ## Open
 
-- **Suspend to RAM** with a Thunderbolt device was tried once, with the
-  dock and on AC. The rest of the machine is not this driver's part:
-  after S3 the Touch Bar stays dark.
+- **S3** with a Thunderbolt device was tried once, with the dock and on
+  AC.
 - **A plug in the 1 s after a switch-off** is ignored, together with the
   controller's own notifies: unplug and plug again.
 - **What would not go upstream as it is.** Three things. The four PCIe
@@ -447,14 +485,14 @@ hook; with this driver hibernation works without it.
 ### tb-ar-shim is installed too
 
 `tb_ar_shim` (package `tb-ar-shim-dkms`, from
-https://github.com/orospakr/linux-apple-alpine-ridge-suspend) makes
-suspend work on these Macs with the kernel's own Thunderbolt driver.
-It puts a PM domain of its own on the controller's PCIe upstream port,
-and so does this driver; a device can have only one. With both
-installed, one of the two loses the port, depending on which loads
-first, and its part fails: suspend, or switching the controller off.
-Not tried; it follows from both modules' code. This driver does what
-`tb_ar_shim` does for suspend, so remove `tb_ar_shim`:
+https://github.com/orospakr/linux-apple-alpine-ridge-suspend) makes S3
+work on these Macs with the kernel's own Thunderbolt driver. It puts a
+PM domain of its own on the controller's PCIe upstream port, and so does
+this driver; a device can have only one. With both installed, one of the
+two loses the port, depending on which loads first, and its part fails:
+S3, or switching the controller off. Not tried; it follows from both
+modules' code. This driver does what `tb_ar_shim` does for S3, so remove
+`tb_ar_shim`:
 
     sudo pacman -R tb-ar-shim-dkms                        # Arch/CachyOS, Omarchy
     sudo ./install.sh uninstall                           # elsewhere, in its repository
