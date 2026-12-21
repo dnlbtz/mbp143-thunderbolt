@@ -28,6 +28,11 @@ RTPC, 0 never):
   removes an xHCI without power. So call RTPC 1 before the _PS0 of
   either runs, leave the ports that are not in D3 yet alone, and try
   again once the controller is idle.
+- Ignore only the plug notifies that the power off causes itself, at
+  three known moments, and take any other one during the power off for
+  a plug, up to three in a row that bring no USB device. Before, a USB
+  device plugged in during the about 4 s of a power off stayed unseen
+  until it was plugged in again.
 - Suspend the four bridges of the chain the way macOS does, _PS3 with
   the bridge in D0. With the PCI core's D3hot first, a power-up within
   about 2.5 s of the cut leaves the NHI unusable until the machine is

@@ -24,8 +24,8 @@
  * does fire on every plug and unplug and sends Notify(NHI0, 0); its
  * handler sets RTPC back to 1, resumes the NHI (which powers the chain)
  * and holds the xHCI resumed for apple_hold_ms, so that a USB device has
- * time to connect. The same GPE also fires when the power off cuts the
- * rails; those notifies are ignored.
+ * time to connect. The same GPE also fires at three moments of the power
+ * off; those notifies are ignored, any other one during it is a plug.
  *
  * The root port itself keeps its power, so the PCI core would take the
  * devices below it for D3hot and read their config space directly; a
@@ -128,7 +128,25 @@ static const u32 apple_pad_requests[] = {
 };
 
 #define APPLE_OFF_DELAY_MS	1000
-#define APPLE_QUIET_MS		1000
+/*
+ * The power off causes plug notifies itself: one or two 47 to 103 ms
+ * after its start, one 31 to 52 ms after the _PS3 of the NHI's port and
+ * sometimes one 53 to 316 ms after the cut. For this long after each of
+ * the three they are ignored, after the last two only the first: a plug
+ * often brings two.
+ */
+#define APPLE_QUIET_MS		150
+#define APPLE_CUT_QUIET_MS	500
+/*
+ * Any other notify during the power off and this long after it is taken
+ * for a plug. Should the power off cause one at another moment, it must
+ * not power the controller up again and again: after so many that brought
+ * no USB device, the next ones are ignored until APPLE_EARLY_GAP_MS after
+ * the last.
+ */
+#define APPLE_EARLY_MS		1000
+#define APPLE_EARLY_MAX		3
+#define APPLE_EARLY_GAP_MS	60000
 /* Between the downstream ports' D3 and the cut, as on macOS */
 #define APPLE_PRECUT_MS		500
 
@@ -152,8 +170,13 @@ static const u32 apple_pad_requests[] = {
  * @pm_held: the NHI and the xHCI are held resumed for the system sleep
  * @s3off: the controller stays off over this suspend to RAM
  * @notify: the notify handler is installed
- * @quiet: the power off is in progress, its own notifies are ignored
- * @quiet_until: and until then (jiffies)
+ * @powering_off: the power off is in progress
+ * @quiet_until: notifies are ignored until then (jiffies)
+ * @quiet_left: so many of them
+ * @early_until: a notify until then came right after a power off (jiffies)
+ * @early_last: the last notify during or right after a power off that was
+ *		taken for a plug (jiffies)
+ * @early_count: how many of them brought no USB device
  * @cutting: the power off has RTPC at 0 and has not been ended by
  *	     something that needs the controller (apple_end_cut())
  * @wake_work: handles a plug notify
@@ -179,8 +202,12 @@ struct tb_apple {
 	bool pm_held;
 	bool s3off;
 	bool notify;
-	bool quiet;
+	bool powering_off;
 	unsigned long quiet_until;
+	unsigned int quiet_left;
+	unsigned long early_until;
+	unsigned long early_last;
+	unsigned int early_count;
 	bool cutting;
 	struct work_struct wake_work;
 	struct delayed_work resume_work;
@@ -483,6 +510,13 @@ static void apple_end_cut(struct tb_apple *ap)
 		apple_set_rtpc(ap, 1);
 }
 
+static void apple_quiet(struct tb_apple *ap, unsigned int ms,
+			unsigned int count)
+{
+	WRITE_ONCE(ap->quiet_left, count);
+	WRITE_ONCE(ap->quiet_until, jiffies + msecs_to_jiffies(ms));
+}
+
 /*
  * One step of the power off: release a port and wait until it has
  * suspended. Ends the power off if @child, the device below it, is awake
@@ -498,8 +532,10 @@ static void apple_port_down(struct tb_apple *ap, struct pci_dev *port,
 	for (i = 0; i < 100 && READ_ONCE(ap->cutting); i++) {
 		if (pm_runtime_suspended(&port->dev))
 			return;
-		if (child && !pm_runtime_suspended(&child->dev))
+		if (child && !pm_runtime_suspended(&child->dev)) {
+			pci_dbg(child, "awake during the power off\n");
 			break;
+		}
 		msleep(20);
 	}
 	if (i == 100)
@@ -582,7 +618,8 @@ static void apple_off_work(struct work_struct *work)
 	 * until the upstream port has suspended and the chain below it is
 	 * marked D3cold.
 	 */
-	WRITE_ONCE(ap->quiet, true);
+	apple_quiet(ap, APPLE_QUIET_MS, UINT_MAX);
+	WRITE_ONCE(ap->powering_off, true);
 	pm_runtime_get_sync(&dsb0->dev);
 	pm_runtime_get_sync(&dsb2->dev);
 	pm_runtime_get_noresume(&root->dev);
@@ -595,16 +632,23 @@ static void apple_off_work(struct work_struct *work)
 	apple_set_rtpc(ap, 0);
 	ap->off = true;
 	WRITE_ONCE(ap->cutting, true);
+	/* From before its _PS3, which apple_port_down() waits 2 s for */
+	apple_quiet(ap, 2000 + APPLE_QUIET_MS, 1);
 	apple_port_down(ap, dsb0, ap->nhi_pdev);
+	WRITE_ONCE(ap->quiet_until,
+		   jiffies + msecs_to_jiffies(APPLE_QUIET_MS));
 	apple_port_down(ap, dsb2, ap->xhci);
 	if (READ_ONCE(ap->cutting))
 		msleep(APPLE_PRECUT_MS);
 	apple_port_down(ap, ups, NULL);
-	if (READ_ONCE(ap->cutting) && pm_runtime_suspended(&ups->dev)) {
+	/*
+	 * Nothing may end it from here on: RTPC 1 during the root port's
+	 * _PS3 would switch the rails on again in the middle of it.
+	 */
+	if (pm_runtime_suspended(&ups->dev) && xchg(&ap->cutting, false)) {
 		pci_walk_bus(root->subordinate, apple_set_d3cold, NULL);
 		WRITE_ONCE(ap->repowered, false);
 		pm_runtime_put_sync_suspend(&root->dev);
-		WRITE_ONCE(ap->cutting, false);
 		/*
 		 * RTPC 1 as soon as the rails are cut: the flags only matter
 		 * at the root port's _PS3, and with them set a later suspend
@@ -630,9 +674,10 @@ static void apple_off_work(struct work_struct *work)
 		pm_runtime_put(&root->dev);
 	}
 	/* The GPE fires for the cut too, a little later */
-	WRITE_ONCE(ap->quiet_until,
-		   jiffies + msecs_to_jiffies(APPLE_QUIET_MS));
-	WRITE_ONCE(ap->quiet, false);
+	apple_quiet(ap, APPLE_CUT_QUIET_MS, 1);
+	WRITE_ONCE(ap->early_until,
+		   jiffies + msecs_to_jiffies(APPLE_EARLY_MS));
+	WRITE_ONCE(ap->powering_off, false);
 	if (ap->off) {
 		pci_info(ap->nhi_pdev, "powering the controller off\n");
 		apple_check_others(ap);
@@ -725,8 +770,10 @@ static int apple_bridge_runtime_resume(struct device *dev)
 	int ret;
 
 	/* Before the _PS0 of the device below, which comes next */
-	if (ap)
+	if (ap && READ_ONCE(ap->cutting)) {
+		pci_dbg(pdev, "resumed during the power off\n");
 		apple_end_cut(ap);
+	}
 
 	/* Not through the NHI, which would have cleared ap->off */
 	if (ap && ap->ups == pdev && READ_ONCE(ap->off)) {
@@ -761,7 +808,7 @@ static void apple_bridge_suspended(struct pci_dev *pdev)
 	else if (pdev == pci_upstream_bridge(ap->nhi_pdev))
 		again = false;	/* the NHI's suspend has scheduled it */
 	else
-		again = !READ_ONCE(ap->off) && !READ_ONCE(ap->quiet);
+		again = !READ_ONCE(ap->off) && !READ_ONCE(ap->powering_off);
 	if (again)
 		mod_delayed_work(system_dfl_wq, &ap->off_work,
 				 msecs_to_jiffies(APPLE_OFF_DELAY_MS));
@@ -981,6 +1028,9 @@ static void apple_release_work(struct work_struct *work)
 	scoped_guard(mutex, &ap->lock) {
 		if (!ap->held)
 			return;
+		/* It was a plug, see apple_early_notify() */
+		if (!apple_xhci_empty(ap))
+			WRITE_ONCE(ap->early_count, 0);
 		pm_runtime_put(&ap->xhci->dev);
 		ap->held = false;
 		mod_delayed_work(system_dfl_wq, &ap->off_work,
@@ -1029,16 +1079,43 @@ static void apple_wake_work(struct work_struct *work)
 	pci_dbg(ap->nhi_pdev, "plug notify\n");
 }
 
+/*
+ * A notify during or right after a power off, but not where the power off
+ * causes its own: is it to be taken for a plug? Only the notify handler
+ * calls this, and the handlers run one at a time.
+ */
+static bool apple_early_notify(struct tb_apple *ap)
+{
+	if (time_after(jiffies, ap->early_last +
+				msecs_to_jiffies(APPLE_EARLY_GAP_MS)))
+		WRITE_ONCE(ap->early_count, 0);
+	if (READ_ONCE(ap->early_count) >= APPLE_EARLY_MAX)
+		return false;
+	ap->early_last = jiffies;
+	WRITE_ONCE(ap->early_count, ap->early_count + 1);
+	return true;
+}
+
 static void apple_notify(acpi_handle handle, u32 event, void *data)
 {
 	struct tb_apple *ap = data;
 
 	if (event != ACPI_NOTIFY_BUS_CHECK && event != ACPI_NOTIFY_DEVICE_CHECK)
 		return;
-	if (READ_ONCE(ap->quiet) ||
-	    time_before(jiffies, READ_ONCE(ap->quiet_until))) {
+	if (time_before(jiffies, READ_ONCE(ap->quiet_until)) &&
+	    READ_ONCE(ap->quiet_left)) {
+		WRITE_ONCE(ap->quiet_left, ap->quiet_left - 1);
 		pci_dbg(ap->nhi_pdev, "notify from the power off, ignored\n");
 		return;
+	}
+	if (READ_ONCE(ap->powering_off) ||
+	    time_before(jiffies, READ_ONCE(ap->early_until))) {
+		if (!apple_early_notify(ap)) {
+			pci_dbg(ap->nhi_pdev, "too many notifies during the power off, ignored\n");
+			return;
+		}
+		pci_dbg(ap->nhi_pdev, "plug during the power off\n");
+		apple_end_cut(ap);
 	}
 	queue_work(system_dfl_wq, &ap->wake_work);
 }
@@ -1193,7 +1270,7 @@ static void apple_pm_done(struct tb_apple *ap)
 	if (READ_ONCE(apple_ports_reset)) {
 		delay = max(delay, APPLE_RESET_WAIT_MS);
 		/* The ports' own plug notifies must not power it up early */
-		WRITE_ONCE(ap->quiet_until, jiffies + msecs_to_jiffies(delay));
+		apple_quiet(ap, delay, UINT_MAX);
 		/* The notifiers are called one after the other */
 		if (READ_ONCE(apple_ports_reset_due)) {
 			WRITE_ONCE(apple_ports_reset_due, false);

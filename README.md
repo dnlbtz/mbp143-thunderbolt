@@ -355,10 +355,16 @@ nothing in Linux does.
   device has time to connect. The same hold makes a USB 3 device seen
   that is plugged in while the controller is on but its xHCI is
   suspended.
-- **Its own notifies.** Cutting the rails fires the same GPE. The
-  handler ignores notifies while the switch-off runs and for 1 s after
-  it; without that, the controller switched back on 40 ms after every
-  switch-off.
+- **Its own notifies.** The switch-off fires the same GPE: at its
+  start, about 40 ms after the `_PS3` of the NHI's port and sometimes
+  up to 0.3 s after the cut. The handler ignores notifies for 150 ms
+  after the first two moments and 500 ms after the cut, after the last
+  two only the first;
+  without that, the controller switched back on after every switch-off.
+  Any other notify during the switch-off is a plug: the switch-off ends,
+  or the controller switches on again right after the cut. Three such
+  notifies in a row that bring no USB device, and the handler ignores
+  them for a minute, so that it cannot keep the controller on.
 - **Woken during the switch-off.** Something may need the controller
   while it is being switched off (a driver unload, a config space
   read). With `RTPC 0` and only one of the NHI and the xHCI awake, the
@@ -456,8 +462,8 @@ kernel version and the kernel's Thunderbolt lines.
 
 - **S3** with a Thunderbolt device was tried once, with the dock and on
   AC.
-- **A plug in the 1 s after a switch-off** is ignored, together with the
-  controller's own notifies: unplug and plug again.
+- **A plug in the 150 ms after the start of a switch-off** is ignored,
+  together with the controller's own notifies: unplug and plug again.
 - **What would not go upstream as it is.** Three things. The four PCIe
   ports of a controller get a PM domain of the driver's own while they
   are already bound to the PCIe port driver. The PCI core's record of a
