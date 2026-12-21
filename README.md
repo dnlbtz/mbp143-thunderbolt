@@ -359,6 +359,12 @@ nothing in Linux does.
   handler ignores notifies while the switch-off runs and for 1 s after
   it; without that, the controller switched back on 40 ms after every
   switch-off.
+- **Woken during the switch-off.** Something may need the controller
+  while it is being switched off (a driver unload, a config space
+  read). With `RTPC 0` and only one of the NHI and the xHCI awake, the
+  firmware would cut the other one's rail alone. So the first resume of
+  a port, or a device found awake again, sets `RTPC 1` and ends the
+  switch-off; it is tried again once the controller is idle.
 - **pciehp and acpiphp.** The NHI and the xHCI are marked
   `pci_ignore_hotplug()`, so the links going down are not taken for an
   unplug.

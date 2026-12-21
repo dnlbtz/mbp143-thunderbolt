@@ -154,6 +154,8 @@ static const u32 apple_pad_requests[] = {
  * @notify: the notify handler is installed
  * @quiet: the power off is in progress, its own notifies are ignored
  * @quiet_until: and until then (jiffies)
+ * @cutting: the power off has RTPC at 0 and has not been ended by
+ *	     something that needs the controller (apple_end_cut())
  * @wake_work: handles a plug notify
  * @resume_work: powers the controller up after a suspend to RAM
  * @release_work: ends the hold of the xHCI
@@ -179,6 +181,7 @@ struct tb_apple {
 	bool notify;
 	bool quiet;
 	unsigned long quiet_until;
+	bool cutting;
 	struct work_struct wake_work;
 	struct delayed_work resume_work;
 	struct delayed_work release_work;
@@ -203,10 +206,10 @@ static bool apple_ports_reset_due;
  * tb_apple_usb_busy() from the domain's runtime suspend, and the
  * bridges' callbacks through apple_find_bridge(). The root port's
  * prepare (apple_find_root()) runs with user space frozen, when no
- * driver is being removed. Of those bridges the
- * upstream port is above the NHI, and the xHCI's downstream port above
- * the xHCI, which tb_apple_remove() resumes too. tb_apple_rtd3() only
- * tests the pointer.
+ * driver is being removed. Of those bridges the upstream port and the
+ * NHI's downstream port are above the NHI, and the xHCI's downstream
+ * port is above the xHCI, which tb_apple_remove() resumes too.
+ * tb_apple_rtd3() only tests the pointer.
  */
 static struct tb_apple *apple_find(struct tb_nhi *nhi)
 {
@@ -466,12 +469,42 @@ static void apple_ports_reset_work(struct work_struct *work)
 
 static DECLARE_WORK(apple_ports_work, apple_ports_reset_work);
 
-static void apple_wait_suspended(struct device *dev)
+/*
+ * Something needs the controller while it is being powered off. The _PS0
+ * of the NHI and the xHCI and the _PS3 of their downstream ports set the
+ * rails from the RTPC flags and from which of the two is in use: with the
+ * flags at 0 and one of the two awake, the other one's rail is cut on its
+ * own. An xHCI without its rail looks unplugged, and pciehp removes it.
+ * So RTPC goes back to 1 before any of these methods runs.
+ */
+static void apple_end_cut(struct tb_apple *ap)
+{
+	if (xchg(&ap->cutting, false))
+		apple_set_rtpc(ap, 1);
+}
+
+/*
+ * One step of the power off: release a port and wait until it has
+ * suspended. Ends the power off if @child, the device below it, is awake
+ * again; a port that is resumed itself ends it in
+ * apple_bridge_runtime_resume().
+ */
+static void apple_port_down(struct tb_apple *ap, struct pci_dev *port,
+			    struct pci_dev *child)
 {
 	int i;
 
-	for (i = 0; i < 100 && !pm_runtime_suspended(dev); i++)
+	pm_runtime_put(&port->dev);
+	for (i = 0; i < 100 && READ_ONCE(ap->cutting); i++) {
+		if (pm_runtime_suspended(&port->dev))
+			return;
+		if (child && !pm_runtime_suspended(&child->dev))
+			break;
 		msleep(20);
+	}
+	if (i == 100)
+		pci_warn(port, "did not suspend for the power off\n");
+	apple_end_cut(ap);
 }
 
 static int apple_set_d3cold(struct pci_dev *pdev, void *data)
@@ -561,17 +594,17 @@ static void apple_off_work(struct work_struct *work)
 	pm_runtime_get_noresume(&ups->dev);
 	apple_set_rtpc(ap, 0);
 	ap->off = true;
-	pm_runtime_put(&dsb0->dev);
-	apple_wait_suspended(&dsb0->dev);
-	pm_runtime_put(&dsb2->dev);
-	apple_wait_suspended(&dsb2->dev);
-	msleep(APPLE_PRECUT_MS);
-	pm_runtime_put(&ups->dev);
-	apple_wait_suspended(&ups->dev);
-	if (pm_runtime_suspended(&ups->dev)) {
+	WRITE_ONCE(ap->cutting, true);
+	apple_port_down(ap, dsb0, ap->nhi_pdev);
+	apple_port_down(ap, dsb2, ap->xhci);
+	if (READ_ONCE(ap->cutting))
+		msleep(APPLE_PRECUT_MS);
+	apple_port_down(ap, ups, NULL);
+	if (READ_ONCE(ap->cutting) && pm_runtime_suspended(&ups->dev)) {
 		pci_walk_bus(root->subordinate, apple_set_d3cold, NULL);
 		WRITE_ONCE(ap->repowered, false);
 		pm_runtime_put_sync_suspend(&root->dev);
+		WRITE_ONCE(ap->cutting, false);
 		/*
 		 * RTPC 1 as soon as the rails are cut: the flags only matter
 		 * at the root port's _PS3, and with them set a later suspend
@@ -587,11 +620,13 @@ static void apple_off_work(struct work_struct *work)
 				 "root port did not suspend, keeping power\n");
 		}
 	} else {
-		apple_set_rtpc(ap, 1);
+		apple_end_cut(ap);
 		ap->off = false;
 		WRITE_ONCE(ap->repowered, false);
-		pci_warn(ap->nhi_pdev,
-			 "upstream port did not suspend, keeping power\n");
+		pci_info(ap->nhi_pdev, "in use again, not powering off\n");
+		/* A config space read leaves the NHI suspended: try again */
+		mod_delayed_work(system_dfl_wq, &ap->off_work,
+				 msecs_to_jiffies(APPLE_OFF_DELAY_MS));
 		pm_runtime_put(&root->dev);
 	}
 	/* The GPE fires for the cut too, a little later */
@@ -624,14 +659,16 @@ static void apple_off_work(struct work_struct *work)
  */
 static struct dev_pm_domain apple_bridge_pm_domain;
 
-/* The controller whose upstream port or xHCI's downstream port this is */
+/* The controller whose upstream or downstream port this is */
 static struct tb_apple *apple_find_bridge(struct pci_dev *pdev)
 {
 	struct tb_apple *ap;
 
 	guard(mutex)(&apple_list_lock);
 	list_for_each_entry(ap, &apple_list, list)
-		if (ap->ups == pdev || pci_upstream_bridge(ap->xhci) == pdev)
+		if (ap->ups == pdev ||
+		    pci_upstream_bridge(ap->xhci) == pdev ||
+		    pci_upstream_bridge(ap->nhi_pdev) == pdev)
 			return ap;
 	return NULL;
 }
@@ -687,6 +724,10 @@ static int apple_bridge_runtime_resume(struct device *dev)
 	struct tb_apple *ap = apple_find_bridge(pdev);
 	int ret;
 
+	/* Before the _PS0 of the device below, which comes next */
+	if (ap)
+		apple_end_cut(ap);
+
 	/* Not through the NHI, which would have cleared ap->off */
 	if (ap && ap->ups == pdev && READ_ONCE(ap->off)) {
 		WRITE_ONCE(ap->repowered, true);
@@ -717,6 +758,8 @@ static void apple_bridge_suspended(struct pci_dev *pdev)
 		return;
 	if (pdev == ap->ups)
 		again = READ_ONCE(ap->repowered);
+	else if (pdev == pci_upstream_bridge(ap->nhi_pdev))
+		again = false;	/* the NHI's suspend has scheduled it */
 	else
 		again = !READ_ONCE(ap->off) && !READ_ONCE(ap->quiet);
 	if (again)

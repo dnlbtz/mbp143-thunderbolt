@@ -22,6 +22,12 @@ RTPC, 0 never):
   on the xHCI, call RTPC 0 on both, take the two downstream ports
   through D3 again, wait 500 ms as macOS does, and suspend the root
   port, whose _PS3 cuts the rails. Call RTPC 1 right after.
+- End that power off when something needs the controller before the
+  rails are cut. With RTPC at 0 and only one of the NHI and the xHCI
+  awake, the firmware cuts the other one's rail on its own, and pciehp
+  removes an xHCI without power. So call RTPC 1 before the _PS0 of
+  either runs, leave the ports that are not in D3 yet alone, and try
+  again once the controller is idle.
 - Suspend the four bridges of the chain the way macOS does, _PS3 with
   the bridge in D0. With the PCI core's D3hot first, a power-up within
   about 2.5 s of the cut leaves the NHI unusable until the machine is
