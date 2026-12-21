@@ -648,10 +648,44 @@ static struct tb_apple *apple_find_root(struct pci_dev *pdev)
 	return NULL;
 }
 
+/*
+ * PUPS under the root port is the firmware's note of the link to the
+ * controller: 1 up, 0 put into L2 for a cut. When a controller stays off
+ * over S3, the firmware powers it up itself at the wake, and the upstream
+ * port's _PS0, finding the power on, leaves PUPS at 0. The next cut then
+ * skips two steps: the link does not go into L2, and bit 26 of the plug
+ * events register CS_20 is not set. A controller cut that way does not
+ * survive a power-up within 1.5 s: it no longer answers until the next
+ * cold start. PUPD(1) is the step _PS0 left out, and it sets PUPS.
+ *
+ * Called once the upstream port has resumed, which every power-up passes.
+ */
+static void apple_note_link_up(struct tb_apple *ap)
+{
+	union acpi_object args[2] = {
+		{ .integer = { ACPI_TYPE_INTEGER, 1 } },
+		{ .integer = { ACPI_TYPE_INTEGER, 2 } },	/* as _PS0 */
+	};
+	struct acpi_object_list list = { ARRAY_SIZE(args), args };
+	acpi_handle h = ACPI_HANDLE(&pcie_find_root_port(ap->ups)->dev);
+	unsigned long long up;
+	acpi_status status;
+
+	if (ACPI_FAILURE(acpi_evaluate_integer(h, "PUPS", NULL, &up)) || up)
+		return;
+	status = acpi_evaluate_object(h, "PUPD", &list, NULL);
+	if (ACPI_FAILURE(status))
+		pci_warn(ap->nhi_pdev, "PUPD(1) failed: %s\n",
+			 acpi_format_exception(status));
+	else
+		pci_dbg(ap->nhi_pdev, "PUPS was 0 with the link up, set to 1\n");
+}
+
 static int apple_bridge_runtime_resume(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct tb_apple *ap = apple_find_bridge(pdev);
+	int ret;
 
 	/* Not through the NHI, which would have cleared ap->off */
 	if (ap && ap->ups == pdev && READ_ONCE(ap->off)) {
@@ -662,7 +696,10 @@ static int apple_bridge_runtime_resume(struct device *dev)
 			pci_warn(ap->nhi_pdev,
 				 "powered up on the way into the suspend\n");
 	}
-	return pci_bus_type.pm->runtime_resume(dev);
+	ret = pci_bus_type.pm->runtime_resume(dev);
+	if (!ret && ap && ap->ups == pdev)
+		apple_note_link_up(ap);
+	return ret;
 }
 
 /*

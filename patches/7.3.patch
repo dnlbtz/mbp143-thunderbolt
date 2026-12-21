@@ -45,6 +45,12 @@ RTPC, 0 never):
   decided in the root port's prepare, after user space is frozen: a
   controller that a config space read has powered up again takes the way
   below.
+- Correct the firmware's note of the link after such an S3. The firmware
+  powers the controller up at the wake, but PUPS under the root port
+  stays 0 (link in L2), and the next cut then leaves the link running
+  and CS_20 bit 26 clear: powered up again within 1.5 s, the controller
+  is gone until the next cold start. So call PUPD(1) once the upstream
+  port has resumed and PUPS is 0.
 - Let the NHI suspend once the xHCI has and no USB device is left. The
   firmware does not report the unplug of a USB device that was plugged
   in during a suspend to RAM, and the controller would stay on.
