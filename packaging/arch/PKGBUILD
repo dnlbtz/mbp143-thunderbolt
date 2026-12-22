@@ -10,7 +10,7 @@
 # the driver after DKMS has built or removed it (reloadDriver).
 
 pkgname=mbp143-thunderbolt-dkms
-pkgver=1.1.0
+pkgver=1.1.1
 pkgrel=1
 pkgdesc='MacBookPro14,3: Thunderbolt driver that powers off idle Thunderbolt 3 controllers, about 1.5 W each, and a module that tells the T1 of every S3 (DKMS)'
 arch=('any')
