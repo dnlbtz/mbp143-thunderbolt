@@ -202,7 +202,7 @@ while it works, only when a call fails. To see the calls at every S3,
 
 DKMS builds the driver again for every new kernel. The driver differs
 between kernel series (7.0, 7.3, ...), so the package carries one patch
-per series, for 7.0 and 7.3 so far:
+per series, for 7.0, 7.3 and 7.4 so far:
 
 - A new kernel of a series the package has (7.3.7 after 7.3.6) gets the
   driver. On Arch/CachyOS the build checks that the new kernel's
@@ -220,7 +220,7 @@ per series, for 7.0 and 7.3 so far:
       the one of linux-source-7.0.0 7.0.0-43.43, whose driver would not
       fit it
 
-- A kernel of a new series (7.4) gets no build, with a line of the same
+- A kernel of a new series (7.5) gets no build, with a line of the same
   kind, and runs with its own driver, controllers powered, until a
   release of this package adds the series.
 
@@ -260,9 +260,10 @@ Nothing else changes in any of these cases.
 | `drivers/thunderbolt/apple.c` | the power-off, S3 and the wait for the TS3 Plus, a new file of the kernel's Thunderbolt driver; the same for every kernel series |
 | `drivers/platform/x86/apple_t1_sleep.c` | the driver that tells the T1 of every S3: it takes the firmware's T1 device `APP7777` and calls its `SOCW` with 0 before each S3 and 1 after the wake; the same for every kernel series |
 | `patches/7.3.patch` | the hooks that call it, for kernel 7.3 (mainline 7.3.6, which CachyOS's 7.3.6-1 uses unchanged): `pci.c`, `quirks.c`, `switch.c`, `tb.c`, `tb.h`, `Makefile`; with a description at the top |
+| `patches/7.4.patch` | the same hooks for kernel 7.4 (mainline 7.4) |
 | `patches/7.0.patch` | the same hooks for kernel 7.0 (Ubuntu 26.04's 7.0.0-44): in `nhi.c` instead of `pci.c`, which 7.0 does not have |
 | `dkms.conf`, `Kbuild`, `packaging/dkms/dkmsPrepare` | the DKMS build of both modules: the kernel's own `drivers/thunderbolt`, `apple.c` added, the patch of the kernel's series applied; on Ubuntu from `linux-source`, elsewhere from the copy below. A kernel it does not fit (a series without a patch, another `thunderbolt.h`) is skipped with one line and keeps its own driver |
-| `packaging/dkms/kernel/7.3.6` | mainline 7.3.6's `drivers/thunderbolt` and `include/linux/thunderbolt.h`, for distributions without a kernel source package; a kernel whose `thunderbolt.h` differs is refused |
+| `packaging/dkms/kernel/7.3.6`, `packaging/dkms/kernel/7.4.0` | mainline 7.3.6's and 7.4's `drivers/thunderbolt` and `include/linux/thunderbolt.h`, for distributions without a kernel source package; a kernel whose `thunderbolt.h` differs is refused |
 | `packaging/dkms/vendorKernel` | adds such a copy for another kernel version, from kernel.org |
 | `packaging/reloadDriver` | reloads the Thunderbolt driver after the package is installed, upgraded or removed, unless a Thunderbolt device is connected |
 | `packaging/arch/PKGBUILD`, `packaging/arch/*.hook` | the package for Arch and CachyOS; its two pacman hooks run `reloadDriver` |

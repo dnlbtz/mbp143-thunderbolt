@@ -1,0 +1,382 @@
+From: Daniel Betz <dnlbtz@gmail.com>
+Subject: [PATCH] thunderbolt: Power off idle Alpine Ridge controllers on Macs
+
+On Macs with Alpine Ridge the firmware can switch a Thunderbolt 3
+controller off while nothing is connected to it. It does so in the
+branch it runs for macOS, which Linux also takes because it answers
+_OSI("Darwin"): the root port's _PS3 cuts the controller's Thunderbolt
+and USB power rails once the RTPC methods of the NHI and of the xHCI
+have both been called with 0 and the two downstream ports have been
+through _PS3 since. Nothing in Linux calls RTPC, so the controllers
+stay powered, about 1.5 W each on a MacBookPro14,3.
+
+Use that path in the thunderbolt driver, by default on the
+MacBookPro14,3 only (apple_rtd3=-1; 1 for every Mac whose firmware has
+RTPC, 0 never):
+
+- The host router gets runtime PM and the routers connected to it do
+  not, so it suspends only while nothing is connected. Its runtime
+  suspend leaves the link controllers' sleep bit alone: on Alpine Ridge
+  that takes the whole controller off the bus at once.
+- Once the NHI and the xHCI are runtime suspended and no USB device is
+  on the xHCI, call RTPC 0 on both, take the two downstream ports
+  through D3 again, wait 500 ms as macOS does, and suspend the root
+  port, whose _PS3 cuts the rails. Call RTPC 1 right after.
+- End that power off when something needs the controller before the
+  rails are cut. With RTPC at 0 and only one of the NHI and the xHCI
+  awake, the firmware cuts the other one's rail on its own, and pciehp
+  removes an xHCI without power. So call RTPC 1 before the _PS0 of
+  either runs, leave the ports that are not in D3 yet alone, and try
+  again once the controller is idle.
+- Ignore only the plug notifies that the power off causes itself, at
+  three known moments, and take any other one during the power off for
+  a plug, up to three in a row that bring no USB device. Before, a USB
+  device plugged in during the about 4 s of a power off stayed unseen
+  until it was plugged in again.
+- Suspend the four bridges of the chain the way macOS does, _PS3 with
+  the bridge in D0. With the PCI core's D3hot first, a power-up within
+  about 2.5 s of the cut leaves the NHI unusable until the machine is
+  powered off.
+- Mark the devices below the root port D3cold before the cut, so that
+  a config space read resumes the chain instead of reading a device
+  without power, which resets the machine.
+- The controller cannot report a plug while it is off, and the xHCI's
+  PME does not reach the CPU. The firmware's hot plug GPE does fire and
+  sends Notify(NHI0, 0); its handler resumes the NHI, which powers the
+  chain up, and holds the xHCI resumed for apple_hold_ms so that a USB
+  device can connect.
+- Power the controller up before hibernation and on removal: for a
+  power off the firmware's _PTS reads both controllers, and a read of
+  one without power resets the machine.
+- Leave a controller that is off without power over a suspend to RAM.
+  Powering it up just before the suspend made the machine wake after
+  3 to 9 s if it had been awake for more than about 80 minutes. The root
+  port and all devices below it are marked as syscore devices for that
+  suspend, so that the PM core calls none of their callbacks. That is
+  decided in the root port's prepare, after user space is frozen: a
+  controller that a config space read has powered up again takes the way
+  below.
+- Correct the firmware's note of the link after such an S3. The firmware
+  powers the controller up at the wake, but PUPS under the root port
+  stays 0 (link in L2), and the next cut then leaves the link running
+  and CS_20 bit 26 clear: powered up again within 1.5 s, the controller
+  is gone until the next cold start. So call PUPD(1) once the upstream
+  port has resumed and PUPS is 0.
+- Let the NHI suspend once the xHCI has and no USB device is left. The
+  firmware does not report the unplug of a USB device that was plugged
+  in during a suspend to RAM, and the controller would stay on.
+- Keep a controller that is on over a suspend to RAM. The NHI's noirq
+  suspend puts the link controllers to sleep, and the controller drops
+  off the bus before the PCI core saves the config space of its PCIe
+  switch ports: saved then it reads all ones, and after the resume the
+  ports have bus numbers ff and the devices below them are gone, also
+  with nothing connected. So the ports save their config space in their
+  suspend_late, after Andrew Clunis's tb_ar_shim for the MacBookPro14,1
+  (https://github.com/orospakr/linux-apple-alpine-ridge-suspend). And
+  before the host router sleeps, while the control channel still runs,
+  clear bit 26 of the plug events register CS_20 and call SXFP(0) under
+  the NHI, from Francisco Beltran Millalen's patch "thunderbolt: Call
+  SXFP() on Apple systems with Alpine Ridge when suspending" (v3):
+  without it, he found, the upstream link stays down after the resume
+  when a device is connected.
+- Keep the controllers over a suspend to idle. They keep their power
+  there, and the sleep bit of the host router's link controllers takes
+  them off the bus, with or without a device connected, until the next
+  restart. So that bit is not set for the host router in suspend to
+  idle: Angel Lindo's patch "linux-omarchy: keep TB3 host router awake
+  in s2idle", unchanged,
+  https://github.com/angellindo/omarchy-pkgs/commit/b88f7ed6af
+- Approve a CalDigit TS3 Plus no sooner than apple_ts3plus_ms (500, 0
+  for at once) after it appears. The approval starts the dock's USB
+  controllers; started 0.41 to 0.47 s after the dock appears, which is
+  when they start if the plug had to power the controller on, the dock's
+  card reader does not come up until the next plug.
+
+On a MacBookPro14,3 with 7.3.6, idle, the SMC's DC-in power drops by
+1.52 W with the left controller off and 1.60 W with the right one; a
+USB 3 device plugged into a controller that is off is up at 5 Gb/s
+about 1.5 s later. With 7.3.7, four suspends to RAM, with nothing
+connected and with a USB 3 stick on either side, brought both
+controllers and the stick back.
+
+Not in a form for mainline: the PM domain is set on PCIe port devices
+that are already bound, the PCI core's current_state is written
+directly, and the xHCI side lives in the thunderbolt driver.
+
+This patch is the part for kernel 7.3: the hooks in pci.c, quirks.c,
+switch.c, tb.c, tb.h and the Makefile. The new file
+drivers/thunderbolt/apple.c is kept beside it, the same for every kernel
+series.
+---
+ drivers/thunderbolt/Makefile |  2 +-
+ drivers/thunderbolt/pci.c    | 34 +++++++++++++++++++++++++++++++++-
+ drivers/thunderbolt/quirks.c |  3 +++
+ drivers/thunderbolt/switch.c | 30 +++++++++++++++++++++++++++---
+ drivers/thunderbolt/tb.c     | 30 ++++++++++++++++++++++++++----
+ drivers/thunderbolt/tb.h     | 26 ++++++++++++++++++++++++++
+ 6 files changed, 116 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/thunderbolt/Makefile b/drivers/thunderbolt/Makefile
+index beb054c..a3f0efc 100644
+--- a/drivers/thunderbolt/Makefile
++++ b/drivers/thunderbolt/Makefile
+@@ -5,7 +5,7 @@ thunderbolt-objs := nhi.o ctl.o tb.o switch.o cap.o pci.o path.o tunnel.o eeprom
+ thunderbolt-objs += domain.o dma_port.o icm.o property.o xdomain.o lc.o tmu.o usb4.o
+ thunderbolt-objs += usb4_port.o nvm.o retimer.o quirks.o clx.o
+ 
+-thunderbolt-${CONFIG_ACPI} += acpi.o
++thunderbolt-${CONFIG_ACPI} += acpi.o apple.o
+ thunderbolt-$(CONFIG_DEBUG_FS) += debugfs.o
+ thunderbolt-$(CONFIG_USB4_CONFIGFS) += configfs.o
+ thunderbolt-${CONFIG_USB4_KUNIT_TEST} += test.o
+diff --git a/drivers/thunderbolt/pci.c b/drivers/thunderbolt/pci.c
+index 9fe2ef4..756c210 100644
+--- a/drivers/thunderbolt/pci.c
++++ b/drivers/thunderbolt/pci.c
+@@ -556,6 +556,21 @@ static const struct tb_nhi_ops icl_nhi_ops = {
+ 	.init_interrupts = nhi_pci_init_msi,
+ };
+ 
++#ifdef CONFIG_ACPI
++/* Alpine Ridge on a Mac whose firmware powers it off when idle */
++static const struct tb_nhi_ops pci_nhi_apple_ops = {
++	.pre_nvm_auth = nhi_pci_start_dma_port,
++	.post_nvm_auth = nhi_pci_complete_dma_port,
++	.request_ring_irq = nhi_pci_ring_request_msix,
++	.release_ring_irq = nhi_pci_ring_release_msix,
++	.shutdown = nhi_pci_release_irq,
++	.is_present = nhi_pci_is_present,
++	.init_interrupts = nhi_pci_init_msi,
++	.runtime_suspend = tb_apple_runtime_suspend,
++	.runtime_resume = tb_apple_runtime_resume,
++};
++#endif
++
+ static int nhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -588,7 +603,18 @@ static int nhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 
+ 	pci_set_master(pdev);
+ 
+-	return nhi_probe(&nhi_pci->nhi);
++#ifdef CONFIG_ACPI
++	if (nhi->ops == &pci_nhi_default_ops && tb_apple_probe(nhi, pdev))
++		nhi->ops = &pci_nhi_apple_ops;
++#endif
++
++	res = nhi_probe(&nhi_pci->nhi);
++	if (res) {
++		tb_apple_remove(nhi);
++		return res;
++	}
++	tb_apple_start(nhi);
++	return 0;
+ }
+ 
+ static void nhi_pci_do_remove(struct pci_dev *pdev, bool reset)
+@@ -604,7 +630,13 @@ static void nhi_pci_do_remove(struct pci_dev *pdev, bool reset)
+ 	if (reset)
+ 		nhi->host_reset = true;
+ 
++	/*
++	 * The NHI is resumed first, so that no runtime suspend of it runs
++	 * while tb_apple_remove() frees what that uses. Leaves the
++	 * controller powered, also for _PTS at power off.
++	 */
+ 	pm_runtime_get_sync(&pdev->dev);
++	tb_apple_remove(nhi);
+ 	pm_runtime_dont_use_autosuspend(&pdev->dev);
+ 	pm_runtime_forbid(&pdev->dev);
+ 
+diff --git a/drivers/thunderbolt/quirks.c b/drivers/thunderbolt/quirks.c
+index 2722918..844896c 100644
+--- a/drivers/thunderbolt/quirks.c
++++ b/drivers/thunderbolt/quirks.c
+@@ -78,6 +78,9 @@ static const struct tb_quirk tb_quirks[] = {
+ 	{ 0x0000, 0x0000, 0x00d4, 0xb070, quirk_force_power_link },
+ 	{ 0x0000, 0x0000, 0x00d4, 0xb071, quirk_force_power_link },
+ 
++	/* CalDigit TS3 Plus: the card reader is lost if approved too early */
++	{ 0x0000, 0x0000, 0x003d, 0x0011, tb_apple_quirk_ts3plus },
++
+ 	/* Intel Titan Ridge CLx is unstable on early firmware versions */
+ 	{ 0x8086, PCI_DEVICE_ID_INTEL_TITAN_RIDGE_DD_BRIDGE, 0x0000, 0x0000,
+ 		  quirk_clx_disable },
+diff --git a/drivers/thunderbolt/switch.c b/drivers/thunderbolt/switch.c
+index d22d8db..cc1f574 100644
+--- a/drivers/thunderbolt/switch.c
++++ b/drivers/thunderbolt/switch.c
+@@ -16,6 +16,7 @@
+ #include <linux/sizes.h>
+ #include <linux/slab.h>
+ #include <linux/string_helpers.h>
++#include <linux/suspend.h>
+ 
+ #include "tb.h"
+ 
+@@ -1904,6 +1905,12 @@ static ssize_t authorized_store(struct device *dev,
+ 	if (val > 2)
+ 		return -EINVAL;
+ 
++	if (val) {
++		ret = tb_apple_approve_wait(sw);
++		if (ret)
++			return ret;
++	}
++
+ 	pm_runtime_get_sync(&sw->dev);
+ 	ret = tb_switch_set_authorized(sw, val);
+ 	pm_runtime_mark_last_busy(&sw->dev);
+@@ -3693,10 +3700,27 @@ void tb_switch_suspend(struct tb_switch *sw, bool runtime)
+ 
+ 	tb_switch_set_wake(sw, flags, runtime);
+ 
+-	if (tb_switch_is_usb4(sw))
++	if (tb_switch_is_usb4(sw)) {
+ 		usb4_switch_set_sleep(sw);
+-	else
+-		tb_lc_set_sleep(sw);
++		return;
++	}
++
++	/*
++	 * The LC sleep bit prepares a Thunderbolt 3 router for power
++	 * removal. In suspend-to-idle the host router stays powered. On
++	 * Alpine Ridge hosts (MacBookPro14,3) setting the bit there
++	 * makes the router stop answering: its PCIe downstream ports are
++	 * already inaccessible before they reach D3hot, and every
++	 * tb_cfg access on resume fails with -ESHUTDOWN. Leave the host
++	 * router awake for suspend-to-idle only.
++	 */
++	if (!runtime && !tb_route(sw) &&
++	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
++		tb_sw_dbg(sw, "suspend-to-idle, not setting LC sleep\n");
++		return;
++	}
++
++	tb_lc_set_sleep(sw);
+ }
+ 
+ /**
+diff --git a/drivers/thunderbolt/tb.c b/drivers/thunderbolt/tb.c
+index 57c11ba..8932068 100644
+--- a/drivers/thunderbolt/tb.c
++++ b/drivers/thunderbolt/tb.c
+@@ -1370,9 +1370,10 @@ static void tb_scan_port(struct tb_port *port)
+ 
+ 	/*
+ 	 * At the moment Thunderbolt 2 and beyond (devices with LC) we
+-	 * can support runtime PM.
++	 * can support runtime PM. Not where the host router is powered
++	 * off when idle: a connected router keeps it powered.
+ 	 */
+-	sw->rpm = sw->generation > 1;
++	sw->rpm = sw->generation > 1 && !tb_apple_rtd3(port->sw->tb->nhi);
+ 
+ 	if (tb_switch_add(sw)) {
+ 		tb_switch_put(sw);
+@@ -3044,8 +3045,12 @@ static int tb_start(struct tb *tb, bool reset)
+ 	 * implement the necessary router operations.
+ 	 */
+ 	tb->root_switch->no_nvm_upgrade = !tb_switch_is_usb4(tb->root_switch);
+-	/* All USB4 routers support runtime PM */
+-	tb->root_switch->rpm = tb_switch_is_usb4(tb->root_switch);
++	/*
++	 * All USB4 routers support runtime PM, and Alpine Ridge on Macs
++	 * whose firmware powers it off when idle.
++	 */
++	tb->root_switch->rpm = tb_switch_is_usb4(tb->root_switch) ||
++			       tb_apple_rtd3(tb->nhi);
+ 
+ 	ret = tb_switch_configure(tb->root_switch);
+ 	if (ret) {
+@@ -3111,6 +3116,8 @@ static int tb_suspend_noirq(struct tb *tb)
+ 	struct tb_cm *tcm = tb_priv(tb);
+ 
+ 	tb_dbg(tb, "suspending...\n");
++	/* While the control channel still runs */
++	tb_apple_suspend_noirq(tb);
+ 	tb_disconnect_and_release_dp(tb);
+ 	tb_switch_exit_redrive(tb->root_switch);
+ 	tb_switch_suspend(tb->root_switch, false);
+@@ -3266,6 +3273,21 @@ static int tb_runtime_suspend(struct tb *tb)
+ 	struct tb_cm *tcm = tb_priv(tb);
+ 
+ 	mutex_lock(&tb->lock);
++	/*
++	 * Nothing is connected when it gets here, and the firmware may
++	 * cut its power next. Do not put the link controllers to sleep:
++	 * on Alpine Ridge that takes the whole controller down at once,
++	 * its PCIe switch included, before the PCIe ports have suspended.
++	 */
++	if (tb_apple_rtd3(tb->nhi)) {
++		if (tb_apple_usb_busy(tb->nhi)) {
++			mutex_unlock(&tb->lock);
++			return -EBUSY;
++		}
++		tcm->hotplug_active = false;
++		mutex_unlock(&tb->lock);
++		return 0;
++	}
+ 	/*
+ 	 * The below call only releases DP resources to allow exiting and
+ 	 * re-entering redrive mode.
+diff --git a/drivers/thunderbolt/tb.h b/drivers/thunderbolt/tb.h
+index 8ed373e..a1b8cea 100644
+--- a/drivers/thunderbolt/tb.h
++++ b/drivers/thunderbolt/tb.h
+@@ -154,6 +154,7 @@ struct tb_switch_tmu {
+  * @rpm_complete: Completion used to wait for runtime resume to
+  *		  complete (ICM only)
+  * @quirks: Quirks used for this Thunderbolt switch
++ * @approve_at: Not approved before this time (jiffies), %0 for at once
+  * @credit_allocation: Are the below buffer allocation parameters valid
+  * @max_usb3_credits: Router preferred number of buffers for USB 3.x
+  * @min_dp_aux_credits: Router preferred minimum number of buffers for DP AUX
+@@ -207,6 +208,7 @@ struct tb_switch {
+ 	u8 depth;
+ 	struct completion rpm_complete;
+ 	unsigned long quirks;
++	unsigned long approve_at;
+ 	bool credit_allocation;
+ 	unsigned int max_usb3_credits;
+ 	unsigned int min_dp_aux_credits;
+@@ -1526,6 +1528,17 @@ int tb_acpi_init(void);
+ void tb_acpi_exit(void);
+ int tb_acpi_power_on_retimers(struct tb_port *port);
+ int tb_acpi_power_off_retimers(struct tb_port *port);
++
++bool tb_apple_probe(struct tb_nhi *nhi, struct pci_dev *pdev);
++void tb_apple_start(struct tb_nhi *nhi);
++void tb_apple_remove(struct tb_nhi *nhi);
++bool tb_apple_rtd3(struct tb_nhi *nhi);
++bool tb_apple_usb_busy(struct tb_nhi *nhi);
++int tb_apple_runtime_suspend(struct tb_nhi *nhi);
++int tb_apple_runtime_resume(struct tb_nhi *nhi);
++void tb_apple_suspend_noirq(struct tb *tb);
++void tb_apple_quirk_ts3plus(struct tb_switch *sw);
++int tb_apple_approve_wait(struct tb_switch *sw);
+ #else
+ static inline bool tb_acpi_add_links(struct tb_nhi *nhi) { return false; }
+ 
+@@ -1539,6 +1552,19 @@ static inline int tb_acpi_init(void) { return 0; }
+ static inline void tb_acpi_exit(void) { }
+ static inline int tb_acpi_power_on_retimers(struct tb_port *port) { return 0; }
+ static inline int tb_acpi_power_off_retimers(struct tb_port *port) { return 0; }
++
++static inline bool tb_apple_probe(struct tb_nhi *nhi, struct pci_dev *pdev)
++{
++	return false;
++}
++
++static inline void tb_apple_start(struct tb_nhi *nhi) { }
++static inline void tb_apple_remove(struct tb_nhi *nhi) { }
++static inline bool tb_apple_rtd3(struct tb_nhi *nhi) { return false; }
++static inline bool tb_apple_usb_busy(struct tb_nhi *nhi) { return false; }
++static inline void tb_apple_suspend_noirq(struct tb *tb) { }
++static inline void tb_apple_quirk_ts3plus(struct tb_switch *sw) { }
++static inline int tb_apple_approve_wait(struct tb_switch *sw) { return 0; }
+ #endif
+ 
+ #ifdef CONFIG_DEBUG_FS
