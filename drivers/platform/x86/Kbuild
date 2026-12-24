@@ -1,1 +1,1 @@
-obj-m := apple_t1_sleep.o
+obj-m := apple_ec_wake.o apple_t1_sleep.o

@@ -2,9 +2,10 @@
 
 Thunderbolt power saving and a working suspend for the 15" MacBook Pro
 of 2017 (MacBookPro14,3) on Linux, with packages for Arch/CachyOS and
-for Ubuntu. The package has two kernel modules: a Thunderbolt driver
-that switches idle Thunderbolt controllers off, and `apple_t1_sleep`,
-which tells the machine's T1 chip of every suspend to RAM (S3).
+for Ubuntu. The package has three kernel modules: a Thunderbolt driver
+that switches idle Thunderbolt controllers off, `apple_t1_sleep`, which
+tells the machine's T1 chip of every suspend to RAM (S3), and
+`apple_ec_wake`, which keeps S3 working after a wake by the lid.
 
 The machine has two Thunderbolt 3 controllers (Intel Alpine Ridge): one
 for the two USB-C ports on the left, one for the two on the right. Each
@@ -89,6 +90,16 @@ Ronald Tschalär's driver for the T1 (2019, revived by Aditya Garg in
 2023, not merged) sends the same two calls in its suspend and resume. It
 was found only shortly before this release.
 
+The embedded controller (EC), the chip that reports the lid to the
+system, records what woke the machine. Once opening the lid has woken it
+from S3, every later S3 ends by itself after 7 to 18 s until that
+record is cleared; a power-off does not clear it. macOS clears it before
+every sleep and after every wake, Linux does not. `apple_ec_wake` does
+it for S3, s2idle and hibernation, on the MacBookPro14,3 only. Tested on
+one with kernel 7.4.0, an alarm set 45 s ahead: after a wake by the lid
+the next S3 ended after 7 s without the module and lasted until the
+alarm with it.
+
 Wi-Fi and sound on the same machine:
 [mbp143-wifi](https://github.com/dnlbtz/mbp143-wifi),
 [mbp143-audio](https://github.com/dnlbtz/mbp143-audio).
@@ -141,7 +152,9 @@ with kernels 7.0.0-30, 7.0.0-43 and 7.0.0-44. Version 1.1.0 with kernel
 7.3.7: on one MacBookPro14,3 under CachyOS, two S3 cycles with a USB 2
 Wi-Fi stick in and one s2idle, both controllers back each time; the
 Ubuntu package installed over 1.0.1 on Ubuntu 26.04, both modules built
-for 7.0.0-43 and 7.0.0-44, and removed.
+for 7.0.0-43 and 7.0.0-44, and removed. Version 1.2.0 with kernel 7.4.0
+on one MacBookPro14,3 under CachyOS; its Ubuntu package is built but not
+tested.
 
 ## Install
 
@@ -198,6 +211,15 @@ while it works, only when a call fails. To see the calls at every S3,
     echo 'module apple_t1_sleep +p' | sudo tee /sys/kernel/debug/dynamic_debug/control
     journalctl -k -b -o cat | grep SOCW
 
+    $ lsmod | grep -o apple_ec_wake
+    apple_ec_wake
+
+It logs nothing while it works, only when a write fails. To see what it
+finds before and after every sleep (all zeros: nothing recorded):
+
+    echo 'module apple_ec_wake +p' | sudo tee /sys/kernel/debug/dynamic_debug/control
+    journalctl -k -b -o cat | grep 'wake latch'
+
 ## Kernel updates
 
 DKMS builds the driver again for every new kernel. The driver differs
@@ -224,8 +246,8 @@ per series, for 7.0, 7.3 and 7.4 so far:
   kind, and runs with its own driver, controllers powered, until a
   release of this package adds the series.
 
-A kernel without the Thunderbolt driver also gets no `apple_t1_sleep`.
-Nothing else changes in any of these cases.
+A kernel without the Thunderbolt driver also gets no `apple_t1_sleep`
+and no `apple_ec_wake`. Nothing else changes in any of these cases.
 
 ## What changes on the machine
 
@@ -245,9 +267,11 @@ Nothing else changes in any of these cases.
 - `apple_t1_sleep.ko*` goes beside it. The kernel loads it at boot on
   every Mac with a T1, by the firmware's T1 device, and it takes that
   device on the MacBookPro14,3 only.
+- `apple_ec_wake.ko*` goes there too. The kernel loads it at boot on the
+  MacBookPro14,3, by the model's name.
 - `/usr/lib/mbp143-thunderbolt/reloadDriver` reloads the driver and
-  loads or unloads `apple_t1_sleep` after an install, an upgrade or a
-  removal (see "Install"). On Arch and CachyOS two pacman hooks in
+  loads or unloads `apple_t1_sleep` and `apple_ec_wake` after an
+  install, an upgrade or a removal (see "Install"). On Arch and CachyOS two pacman hooks in
   `/usr/share/libalpm/hooks` run it, after DKMS has built the driver and
   before DKMS removes it; on Ubuntu the package's own scripts do.
 - Nothing else: no service, no configuration file, no change to the
@@ -259,10 +283,11 @@ Nothing else changes in any of these cases.
 |---|---|
 | `drivers/thunderbolt/apple.c` | the power-off, S3 and the wait for the TS3 Plus, a new file of the kernel's Thunderbolt driver; the same for every kernel series |
 | `drivers/platform/x86/apple_t1_sleep.c` | the driver that tells the T1 of every S3: it takes the firmware's T1 device `APP7777` and calls its `SOCW` with 0 before each S3 and 1 after the wake; the same for every kernel series |
+| `drivers/platform/x86/apple_ec_wake.c` | the module that writes zeros to the EC's record of wake events (eight bytes from 0x6c) before and after every sleep; the same for every kernel series |
 | `patches/7.3.patch` | the hooks that call it, for kernel 7.3 (mainline 7.3.6, which CachyOS's 7.3.6-1 uses unchanged): `pci.c`, `quirks.c`, `switch.c`, `tb.c`, `tb.h`, `Makefile`; with a description at the top |
 | `patches/7.4.patch` | the same hooks for kernel 7.4 (mainline 7.4) |
 | `patches/7.0.patch` | the same hooks for kernel 7.0 (Ubuntu 26.04's 7.0.0-44): in `nhi.c` instead of `pci.c`, which 7.0 does not have |
-| `dkms.conf`, `Kbuild`, `packaging/dkms/dkmsPrepare` | the DKMS build of both modules: the kernel's own `drivers/thunderbolt`, `apple.c` added, the patch of the kernel's series applied; on Ubuntu from `linux-source`, elsewhere from the copy below. A kernel it does not fit (a series without a patch, another `thunderbolt.h`) is skipped with one line and keeps its own driver |
+| `dkms.conf`, `Kbuild`, `packaging/dkms/dkmsPrepare` | the DKMS build of the three modules: the kernel's own `drivers/thunderbolt`, `apple.c` added, the patch of the kernel's series applied; on Ubuntu from `linux-source`, elsewhere from the copy below. A kernel it does not fit (a series without a patch, another `thunderbolt.h`) is skipped with one line and keeps its own driver |
 | `packaging/dkms/kernel/7.3.6`, `packaging/dkms/kernel/7.4.0` | mainline 7.3.6's and 7.4's `drivers/thunderbolt` and `include/linux/thunderbolt.h`, for distributions without a kernel source package; a kernel whose `thunderbolt.h` differs is refused |
 | `packaging/dkms/vendorKernel` | adds such a copy for another kernel version, from kernel.org |
 | `packaging/reloadDriver` | reloads the Thunderbolt driver after the package is installed, upgraded or removed, unless a Thunderbolt device is connected |
