@@ -33,6 +33,11 @@ RTPC, 0 never):
   a plug, up to three in a row that bring no USB device. Before, a USB
   device plugged in during the about 4 s of a power off stayed unseen
   until it was plugged in again.
+- Do not start a power off while one of the four bridges above may not
+  suspend ("on" in its power/control, pcie_port_pm=off): it would be
+  tried again every 3 s without end. Schedule it when a bridge suspends
+  with the controller still on, and again after a power off whose root
+  port did not suspend, which left the controller on until the next plug.
 - Suspend the four bridges of the chain the way macOS does, _PS3 with
   the bridge in D0. With the PCI core's D3hot first, a power-up within
   about 2.5 s of the cut leaves the NHI unusable until the machine is
@@ -103,7 +108,7 @@ Not in a form for mainline: the PM domain is set on PCIe port devices
 that are already bound, the PCI core's current_state is written
 directly, and the xHCI side lives in the thunderbolt driver.
 
-This patch is the part for kernel 7.3: the hooks in pci.c, quirks.c,
+This patch is the part for kernel 7.4: the hooks in pci.c, quirks.c,
 switch.c, tb.c, tb.h and the Makefile. The new file
 drivers/thunderbolt/apple.c is kept beside it, the same for every kernel
 series.

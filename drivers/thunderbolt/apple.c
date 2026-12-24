@@ -233,7 +233,8 @@ static bool apple_ports_reset_due;
  * tb_apple_usb_busy() from the domain's runtime suspend, and the
  * bridges' callbacks through apple_find_bridge(). The root port's
  * prepare (apple_find_root()) runs with user space frozen, when no
- * driver is being removed. Of those bridges the upstream port and the
+ * driver is being removed; its runtime suspend finds the state the same
+ * way, and is above the NHI too. Of those bridges the upstream port and the
  * NHI's downstream port are above the NHI, and the xHCI's downstream
  * port is above the xHCI, which tb_apple_remove() resumes too.
  * tb_apple_rtd3() only tests the pointer.
@@ -543,6 +544,19 @@ static void apple_port_down(struct tb_apple *ap, struct pci_dev *port,
 	apple_end_cut(ap);
 }
 
+/*
+ * May every bridge of the chain suspend? Not with "on" in the power/control
+ * of one, or with pcie_port_pm=off on the kernel command line: a power off
+ * would wait for that bridge in vain, again and again. Allowed again, the
+ * bridge suspends, and apple_bridge_suspended() schedules the power off.
+ */
+static bool apple_bridges_allowed(struct pci_dev *dsb0, struct pci_dev *dsb2,
+				  struct pci_dev *ups, struct pci_dev *root)
+{
+	return dsb0->dev.power.runtime_auto && dsb2->dev.power.runtime_auto &&
+	       ups->dev.power.runtime_auto && root->dev.power.runtime_auto;
+}
+
 static int apple_set_d3cold(struct pci_dev *pdev, void *data)
 {
 	/* What the PCI core does below a bridge it has put into D3cold */
@@ -609,6 +623,10 @@ static void apple_off_work(struct work_struct *work)
 		return;
 	if (!dsb0 || !dsb2 || !ups || !root)
 		return;
+	if (!apple_bridges_allowed(dsb0, dsb2, ups, root)) {
+		pci_dbg(ap->nhi_pdev, "a bridge above may not suspend, keeping power\n");
+		return;
+	}
 
 	/*
 	 * Both downstream ports go through D3 again with RTPC 0, the
@@ -662,6 +680,9 @@ static void apple_off_work(struct work_struct *work)
 			WRITE_ONCE(ap->repowered, false);
 			pci_warn(ap->nhi_pdev,
 				 "root port did not suspend, keeping power\n");
+			/* Its later suspend does not cut with RTPC 1: try again */
+			mod_delayed_work(system_dfl_wq, &ap->off_work,
+					 msecs_to_jiffies(APPLE_OFF_DELAY_MS));
 		}
 	} else {
 		apple_end_cut(ap);
@@ -791,25 +812,21 @@ static int apple_bridge_runtime_resume(struct device *dev)
 }
 
 /*
- * The upstream port: power off again what came up without the NHI.
- * The xHCI's downstream port: the xHCI has suspended, which the power
- * off waits for. It may do so long after the NHI, when something held
- * it resumed (its power/control, set to "on" on AC by TLP, say).
+ * A bridge of the chain has suspended while the controller is on: the xHCI
+ * or a bridge may have been held resumed until long after the NHI's suspend
+ * (its power/control, set to "on" on AC by TLP, say), and the power off
+ * waits for all of them. Not during a power off, which suspends them itself.
+ * The upstream port with the controller off: power off again what came up
+ * without the NHI.
  */
 static void apple_bridge_suspended(struct pci_dev *pdev)
 {
-	struct tb_apple *ap = apple_find_bridge(pdev);
-	bool again;
+	struct tb_apple *ap = apple_find_bridge(pdev) ?: apple_find_root(pdev);
 
 	if (!ap || READ_ONCE(ap->removing))
 		return;
-	if (pdev == ap->ups)
-		again = READ_ONCE(ap->repowered);
-	else if (pdev == pci_upstream_bridge(ap->nhi_pdev))
-		again = false;	/* the NHI's suspend has scheduled it */
-	else
-		again = !READ_ONCE(ap->off) && !READ_ONCE(ap->powering_off);
-	if (again)
+	if ((!READ_ONCE(ap->off) && !READ_ONCE(ap->powering_off)) ||
+	    (pdev == ap->ups && READ_ONCE(ap->repowered)))
 		mod_delayed_work(system_dfl_wq, &ap->off_work,
 				 msecs_to_jiffies(APPLE_OFF_DELAY_MS));
 }
