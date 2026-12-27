@@ -1,0 +1,57 @@
+#!/bin/sh
+# checkFaults -- warn when a MacBookPro14,3 shows a hardware fault this
+# package has a mitigation for, and say how to turn it on. Run as root by
+# the packages after an install or an upgrade, or by hand:
+# sudo /usr/lib/mbp143-thunderbolt/checkFaults
+#
+# A T1 that ends every S3 (apple_t1_sleep hold_answer=1): the T1 does not
+# answer the firmware at the S3 entry, and the firmware has it switch
+# itself off. So after an S3 it is gone from USB until the next restart.
+# Before the first S3 after a restart this fault does not show.
+#
+# Reads only. Always ends with 0. Prints nothing on another model.
+
+read -r model 2>/dev/null </sys/class/dmi/id/product_name
+[ "$model" = "MacBookPro14,3" ] || exit 0
+
+t1_gone() {
+	[ -e /sys/bus/acpi/devices/APP7777:00 ] || return 1
+	read -r sleeps 2>/dev/null </sys/power/suspend_stats/success
+	[ "${sleeps:-0}" -gt 0 ] || return 1
+	read -r held 2>/dev/null </sys/module/apple_t1_sleep/parameters/hold_answer
+	[ "$held" != Y ] || return 1
+	for usb in /sys/bus/usb/devices/*; do
+		read -r vendor 2>/dev/null <"$usb/idVendor" || continue
+		read -r product 2>/dev/null <"$usb/idProduct" || continue
+		case $vendor:$product in
+		05ac:8600) return 1 ;;	# the T1 running
+		05ac:1281) return 1 ;;	# the T1 in recovery mode
+		esac
+	done
+	return 0
+}
+
+if t1_gone; then
+cat <<TEXT
+
+  ****************************************************************
+  *  WARNING: the T1 chip of this MacBook may have a HARDWARE    *
+  *  FAULT that ends suspend.                                    *
+  ****************************************************************
+
+     T1 (05ac:8600): gone from USB since the machine slept
+
+  It seems not to answer the firmware when the machine goes to sleep.
+  With such a T1 every S3 ends by itself after about 43 s.
+
+  If S3 ends that way, turn on the mitigation and restart the computer:
+
+  echo 'options apple_t1_sleep hold_answer=1' |
+    sudo tee /etc/modprobe.d/apple_t1_sleep.conf
+
+  More: https://github.com/dnlbtz/mbp143-thunderbolt
+        "Hardware fault mitigations"
+
+TEXT
+fi
+exit 0

@@ -47,7 +47,7 @@ package() {
   install -Dm644 Kbuild "$dest/Kbuild"
   install -Dm644 -t "$dest/patches" patches/*.patch
   install -Dm644 LICENSE "$dest/LICENSE"
-  install -Dm755 packaging/reloadDriver "$pkgdir/usr/lib/mbp143-thunderbolt/reloadDriver"
-  install -Dm644 -t "$pkgdir/usr/share/libalpm/hooks" packaging/arch/72-mbp143-thunderbolt-*.hook
+  install -Dm755 -t "$pkgdir/usr/lib/mbp143-thunderbolt" packaging/reloadDriver packaging/checkFaults
+  install -Dm644 -t "$pkgdir/usr/share/libalpm/hooks" packaging/arch/*-mbp143-thunderbolt-*.hook
   find packaging/dkms/kernel -type f -exec install -Dm644 {} "$dest/{}" \;
 }

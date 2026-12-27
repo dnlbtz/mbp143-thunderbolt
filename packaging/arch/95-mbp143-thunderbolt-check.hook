@@ -1,0 +1,12 @@
+# Warn about a known hardware fault, after mkinitcpio's hook (90) so that the
+# warning is not lost above its output.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = mbp143-thunderbolt-dkms
+
+[Action]
+Description = Checking for known hardware faults
+When = PostTransaction
+Exec = /usr/lib/mbp143-thunderbolt/checkFaults

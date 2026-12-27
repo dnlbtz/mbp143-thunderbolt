@@ -36,7 +36,7 @@ install -Dm644 -t "$src/drivers/platform/x86" drivers/platform/x86/*.c drivers/p
 install -Dm644 Kbuild "$src/Kbuild"
 install -Dm644 -t "$src/patches" patches/*.patch
 install -Dm644 LICENSE "$src/LICENSE"
-install -Dm755 packaging/reloadDriver "$root/usr/lib/mbp143-thunderbolt/reloadDriver"
+install -Dm755 -t "$root/usr/lib/mbp143-thunderbolt" packaging/reloadDriver packaging/checkFaults
 find packaging/dkms/kernel -type f -exec install -Dm644 {} "$src/{}" \;
 
 mkdir -p "$root/DEBIAN"
@@ -80,6 +80,7 @@ for k in /lib/modules/*; do
   fi
 done
 /usr/lib/mbp143-thunderbolt/reloadDriver
+/usr/lib/mbp143-thunderbolt/checkFaults
 POST
 
 cat > "$root/DEBIAN/prerm" <<PRE

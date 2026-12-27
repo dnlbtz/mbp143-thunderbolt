@@ -22,10 +22,24 @@
  * tested, and the one that keeps the T1's USB device awake around it.
  * Only for S3: s2idle and hibernation also run prepare and complete,
  * and whether the T1 wants SOCW there is not known.
+ *
+ * hold_answer=1 is a hardware fault mitigation, off by default, for a
+ * machine whose T1 answers SOCW but not what the firmware sends it at the
+ * S3 entry (seen on one MacBookPro14,3 with its Touch Bar disconnected).
+ * The firmware (SmmPlatform, 529.140.2) then waits 18 s, tells the T1 to
+ * switch itself off, and at the next S3, with the T1 gone, waits twice and
+ * sets the RTC to wake the machine 3 s later:
+ * every S3 ends by itself. It takes the T1's answer from one line, high
+ * when idle and low for "done". With the option the chipset's pull-down
+ * holds that line low from the late suspend to the early resume, so the
+ * firmware goes on at once; the T1 stays on through the S3.
  */
 
 #include <linux/acpi.h>
+#include <linux/bits.h>
+#include <linux/delay.h>
 #include <linux/dmi.h>
+#include <linux/io.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
@@ -35,8 +49,27 @@
 #define SOCW_HOST_ASLEEP	0
 #define SOCW_HOST_AWAKE		1
 
+/*
+ * The T1's answer line, 0x0106000A in the DSDT: pad 10 of GPP_G in the
+ * PCH's GPIO community 1. Second register of the pad: the termination.
+ */
+#define T1_ANSWER_PAD		0xfdae06f8
+#define PAD_CFG0		0x0
+#define PAD_CFG0_RXSTATE	BIT(1)
+#define PAD_CFG1		0x4
+#define PAD_CFG1_TERM		GENMASK(13, 10)
+#define PAD_CFG1_TERM_5K_PD	(0x2 << 10)
+
+static bool hold_answer;
+module_param(hold_answer, bool, 0644);
+MODULE_PARM_DESC(hold_answer,
+	"Hold the T1's answer line low during S3, for a T1 that does not answer the firmware and so ends every S3 (default: N)");
+
 struct apple_t1_sleep {
-	bool asleep;	/* SOCW(0) sent, SOCW(1) due */
+	bool asleep;		/* SOCW(0) sent, SOCW(1) due */
+	bool held;		/* the answer line is pulled down */
+	u32 term;		/* its termination before that */
+	void __iomem *pad;
 };
 
 static void apple_t1_socw(struct device *dev, u64 state)
@@ -72,9 +105,46 @@ static void apple_t1_complete(struct device *dev)
 	t1->asleep = false;
 }
 
+static int apple_t1_suspend_noirq(struct device *dev)
+{
+	struct apple_t1_sleep *t1 = dev_get_drvdata(dev);
+	u32 cfg1;
+
+	if (!hold_answer || !t1->asleep)
+		return 0;
+	cfg1 = readl(t1->pad + PAD_CFG1);
+	t1->term = cfg1 & PAD_CFG1_TERM;
+	writel((cfg1 & ~PAD_CFG1_TERM) | PAD_CFG1_TERM_5K_PD,
+	       t1->pad + PAD_CFG1);
+	t1->held = true;
+	readl(t1->pad + PAD_CFG1);
+	usleep_range(1000, 2000);
+	if (readl(t1->pad + PAD_CFG0) & PAD_CFG0_RXSTATE)
+		dev_warn(dev, "the T1's answer line stays high\n");
+	else
+		dev_dbg(dev, "answer line held low\n");
+	return 0;
+}
+
+static int apple_t1_resume_noirq(struct device *dev)
+{
+	struct apple_t1_sleep *t1 = dev_get_drvdata(dev);
+	u32 cfg1;
+
+	if (!t1->held)
+		return 0;
+	cfg1 = readl(t1->pad + PAD_CFG1);
+	writel((cfg1 & ~PAD_CFG1_TERM) | t1->term, t1->pad + PAD_CFG1);
+	t1->held = false;
+	dev_dbg(dev, "answer line released\n");
+	return 0;
+}
+
 static const struct dev_pm_ops apple_t1_pm_ops = {
 	.prepare = pm_sleep_ptr(apple_t1_prepare),
 	.complete = pm_sleep_ptr(apple_t1_complete),
+	.suspend_noirq = pm_sleep_ptr(apple_t1_suspend_noirq),
+	.resume_noirq = pm_sleep_ptr(apple_t1_resume_noirq),
 };
 
 /* Tested on this model only; the other T1 Macs have APP7777 too */
@@ -100,6 +170,9 @@ static int apple_t1_probe(struct platform_device *pdev)
 
 	t1 = devm_kzalloc(dev, sizeof(*t1), GFP_KERNEL);
 	if (!t1)
+		return -ENOMEM;
+	t1->pad = devm_ioremap(dev, T1_ANSWER_PAD, 8);
+	if (!t1->pad)
 		return -ENOMEM;
 	platform_set_drvdata(pdev, t1);
 	return 0;

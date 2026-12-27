@@ -104,6 +104,43 @@ Wi-Fi and sound on the same machine:
 [mbp143-wifi](https://github.com/dnlbtz/mbp143-wifi),
 [mbp143-audio](https://github.com/dnlbtz/mbp143-audio).
 
+## Hardware fault mitigations
+
+Some MacBooks have a hardware fault that others of the same model do not
+have. For the faults below the package has a mitigation. Each is off by
+default and only for a machine with that fault.
+
+The package looks for these faults when it is installed or upgraded. If
+it finds one, it prints a warning with the command that turns the
+mitigation on. No warning does not prove that there is no fault. To look
+again later:
+
+    sudo /usr/lib/mbp143-thunderbolt/checkFaults
+
+### A T1 that ends every S3
+
+Every S3 ends by itself, after about 23 s the first time and about 43 s
+from then on, and the T1 (`05ac:8600`) is gone from USB after the first.
+The T1 does not answer the message the firmware sends it at every S3
+entry, and the firmware then sets a clock alarm that wakes the machine.
+Seen on one MacBookPro14,3 with its Touch Bar disconnected.
+
+The check finds it only if the machine has slept since the last restart,
+because the T1 is on USB until then.
+
+With `hold_answer=1`, `apple_t1_sleep` holds the T1's answer line low
+during S3, which the firmware takes for the answer. To turn it on, run
+this and restart the computer:
+
+    echo 'options apple_t1_sleep hold_answer=1' | sudo tee /etc/modprobe.d/apple_t1_sleep.conf
+
+- It works for S3 only, and on the MacBookPro14,3 only.
+- The T1 stays on during S3; the power it draws there is not known.
+
+Tested on that machine with kernel 7.4.0: three S3 cycles of 60 s and
+one of 240 s lasted until the alarm, and one of 41 minutes until a key
+woke it. The T1 was on USB after each, and the camera worked.
+
 ## How it performs
 
 The same MacBookPro14,3, idle, nothing plugged into the USB-C ports
@@ -274,6 +311,9 @@ and no `apple_ec_wake`. Nothing else changes in any of these cases.
   install, an upgrade or a removal (see "Install"). On Arch and CachyOS two pacman hooks in
   `/usr/share/libalpm/hooks` run it, after DKMS has built the driver and
   before DKMS removes it; on Ubuntu the package's own scripts do.
+- `/usr/lib/mbp143-thunderbolt/checkFaults` warns after an install or an
+  upgrade if the machine shows a hardware fault (see "Hardware fault
+  mitigations"). It changes nothing.
 - Nothing else: no service, no configuration file, no change to the
   kernel command line.
 
@@ -291,7 +331,8 @@ and no `apple_ec_wake`. Nothing else changes in any of these cases.
 | `packaging/dkms/kernel/7.3.6`, `packaging/dkms/kernel/7.4.0` | mainline 7.3.6's and 7.4's `drivers/thunderbolt` and `include/linux/thunderbolt.h`, for distributions without a kernel source package; a kernel whose `thunderbolt.h` differs is refused |
 | `packaging/dkms/vendorKernel` | adds such a copy for another kernel version, from kernel.org |
 | `packaging/reloadDriver` | reloads the Thunderbolt driver after the package is installed, upgraded or removed, unless a Thunderbolt device is connected |
-| `packaging/arch/PKGBUILD`, `packaging/arch/*.hook` | the package for Arch and CachyOS; its two pacman hooks run `reloadDriver` |
+| `packaging/checkFaults` | warns when the machine shows a fault the package has a mitigation for |
+| `packaging/arch/PKGBUILD`, `packaging/arch/*.hook` | the package for Arch and CachyOS; its pacman hooks run `reloadDriver` and `checkFaults` |
 | `packaging/debian/buildDeb` | the package for Ubuntu and Kubuntu, built with `dpkg-deb`; it rebuilds the initramfs, which carries the `thunderbolt` driver there |
 
 ## How it works
