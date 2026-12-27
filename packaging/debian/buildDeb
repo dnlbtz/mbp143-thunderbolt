@@ -59,7 +59,9 @@ Description: Thunderbolt power-off and S3 for the MacBookPro14,3 (DKMS)
  back after S3, and S3 with the charger in does not end by itself after
  a few seconds. And apple_ec_wake, which clears the embedded
  controller's record of the last wake: without it every S3 after a wake
- by the lid ends by itself after 7 to 18 s. Built by DKMS for every
+ by the lid ends by itself after 7 to 18 s. And apple_charger_port,
+ a hardware fault mitigation, off by default, for a USB-C port that ends
+ S3 and hibernation when the battery is full. Built by DKMS for every
  installed kernel, the Thunderbolt driver from the distribution's own
  kernel source (linux-source).
 CTRL

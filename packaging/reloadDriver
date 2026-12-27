@@ -1,9 +1,10 @@
 #!/bin/sh
-# reloadDriver -- load the Thunderbolt driver, apple_t1_sleep and
-# apple_ec_wake the system has now, right after mbp143-thunderbolt-dkms was installed,
-# upgraded or removed, so that no restart is needed. Run as root by the
-# packages: pacman's hooks 72-mbp143-thunderbolt-*.hook (after DKMS has
-# built or removed the driver), the deb's postinst and prerm.
+# reloadDriver -- load the Thunderbolt driver, apple_t1_sleep,
+# apple_ec_wake and apple_charger_port the system has now, right after
+# mbp143-thunderbolt-dkms was installed, upgraded or removed, so that no
+# restart is needed. Run as root by the packages: pacman's hooks
+# 72-mbp143-thunderbolt-*.hook (after DKMS has built or removed the
+# driver), the deb's postinst and prerm.
 #
 # Does nothing when the driver is not loaded: its next load takes the
 # new one. Does not reload, and says so, while a Thunderbolt device or
@@ -11,9 +12,10 @@
 
 p=mbp143-thunderbolt-dkms
 
-# The two S3 modules: the ones DKMS has built in place of loaded ones,
-# none once DKMS has removed them. They work only on the MacBookPro14,3.
-for m in apple_t1_sleep apple_ec_wake; do
+# The three modules for sleep: the ones DKMS has built in place of loaded ones,
+# none once DKMS has removed them. They work only on the MacBookPro14,3, and
+# apple_charger_port loads only with its parameter ports set.
+for m in apple_t1_sleep apple_ec_wake apple_charger_port; do
 	grep -q "^$m " /proc/modules && rmmod $m
 	modprobe -q $m 2>/dev/null
 done

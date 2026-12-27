@@ -2,9 +2,10 @@
 #
 # The thunderbolt module with Apple's power-off for idle Alpine Ridge
 # controllers, on by default on the MacBookPro14,3, apple_t1_sleep,
-# which tells the T1 of every S3 there, and apple_ec_wake, which clears
-# the EC's wake latch around every sleep, as a DKMS package whose build
-# needs no network: the kernel's drivers/thunderbolt comes vendored
+# which tells the T1 of every S3 there, apple_ec_wake, which clears the
+# EC's wake latch around every sleep, and apple_charger_port, a hardware
+# fault mitigation for a USB-C port, off by default, as a DKMS package
+# whose build needs no network: the kernel's drivers/thunderbolt comes vendored
 # (packaging/dkms/kernel/<x.y.z>, vendorKernel). Builds from the tree this
 # file sits in: `makepkg -f` here. pacman's mkinitcpio hook rebuilds the
 # initramfs after DKMS, also on removal; this package's own hooks reload
@@ -13,7 +14,7 @@
 pkgname=mbp143-thunderbolt-dkms
 pkgver=1.2.0
 pkgrel=1
-pkgdesc='MacBookPro14,3: Thunderbolt driver that powers off idle Thunderbolt 3 controllers, about 1.5 W each, and two modules for S3 (DKMS)'
+pkgdesc='MacBookPro14,3: Thunderbolt driver that powers off idle Thunderbolt 3 controllers, about 1.5 W each, and three modules for sleep (DKMS)'
 arch=('any')
 url='https://github.com/dnlbtz/mbp143-thunderbolt'
 license=('GPL-2.0-only')

@@ -2,10 +2,12 @@
 
 Thunderbolt power saving and a working suspend for the 15" MacBook Pro
 of 2017 (MacBookPro14,3) on Linux, with packages for Arch/CachyOS and
-for Ubuntu. The package has three kernel modules: a Thunderbolt driver
+for Ubuntu. The package has four kernel modules: a Thunderbolt driver
 that switches idle Thunderbolt controllers off, `apple_t1_sleep`, which
-tells the machine's T1 chip of every suspend to RAM (S3), and
-`apple_ec_wake`, which keeps S3 working after a wake by the lid.
+tells the machine's T1 chip of every suspend to RAM (S3),
+`apple_ec_wake`, which keeps S3 working after a wake by the lid, and
+`apple_charger_port`, a hardware fault mitigation for a USB-C port, off
+by default.
 
 The machine has two Thunderbolt 3 controllers (Intel Alpine Ridge): one
 for the two USB-C ports on the left, one for the two on the right. Each
@@ -141,6 +143,58 @@ Tested on that machine with kernel 7.4.0: three S3 cycles of 60 s and
 one of 240 s lasted until the alarm, and one of 41 minutes until a key
 woke it. The T1 was on USB after each, and the camera worked.
 
+### A USB-C port that ends S3 with a full battery
+
+With the charger in one certain port and the battery full, S3 often ends
+by itself after 10 to 15 s, and a machine that hibernates switches
+itself on again after about 30 s; with the charger in another port both
+last. In every sleep with a full battery the machine asks the charger
+for a lower voltage. The USB-C controller of the faulty port restarts on
+that request if the charger has been in it for more than about 78
+minutes, and the charger's return wakes the machine. Seen on one port of
+one MacBookPro14,3.
+
+The check compares two counters the machine keeps for every port, the
+attaches and the detaches: each restart adds an attach without a detach.
+The faulty port had 310 more attaches than detaches, the good ones at
+most one. The warning comes from 10 on.
+
+Charging through another port avoids the fault. For the faulty port,
+`apple_charger_port` has its controller restart just before the sleep,
+which takes about 4 s, or about 5 s if it does not restart because the
+charger was plugged in recently. To turn it on, run this with the number
+of the port (several ports: `ports=1,3`) and restart the computer:
+
+    echo 'options apple_charger_port ports=3' | sudo tee /etc/modprobe.d/apple_charger_port.conf
+
+| `ports` | USB-C port |
+|---|---|
+| 1 | left rear |
+| 2 | left near |
+| 3 | right rear |
+| 4 | right near |
+
+Rear is at the display's hinge, near is closer to the user.
+
+- Without `ports` the module does not load.
+- It does nothing when the charger is in a port not named, when the
+  battery is not full, for example with a charge limit of 60 %, or
+  within 70 minutes of its last restart.
+- It does nothing while a USB hub is connected. A dock or a monitor that
+  charges the machine would lose its devices while they are in use.
+- A battery that becomes full more than about 78 minutes into the sleep
+  can probably still end it.
+- It needs the kernel's `applesmc` driver, and works on the
+  MacBookPro14,3 only.
+
+Two MacBookPro14,3 were tested with kernel 7.4.0. On one, the right rear
+port has the fault, both near ports do not, and the left rear port was
+not tested; on the other, only the right rear port was tested, and it
+does not have the fault. With the module, the battery full and the
+charger in the faulty port, two S3 cycles of 40 and 90 s and two
+hibernations lasted until the alarm; without it an S3 of 90 s ended
+after 10 s.
+
 ## How it performs
 
 The same MacBookPro14,3, idle, nothing plugged into the USB-C ports
@@ -257,6 +311,16 @@ finds before and after every sleep (all zeros: nothing recorded):
     echo 'module apple_ec_wake +p' | sudo tee /sys/kernel/debug/dynamic_debug/control
     journalctl -k -b -o cat | grep 'wake latch'
 
+    $ cat /sys/module/apple_charger_port/parameters/ports
+    3
+
+The faulty ports it is set to; "No such file" without `ports`, because
+the module is then not loaded. It logs nothing while it works, only when
+the SMC does not answer. To see what it does before every sleep:
+
+    echo 'module apple_charger_port +p' | sudo tee /sys/kernel/debug/dynamic_debug/control
+    journalctl -k -b -o cat | grep apple_charger_port
+
 ## Kernel updates
 
 DKMS builds the driver again for every new kernel. The driver differs
@@ -283,8 +347,9 @@ per series, for 7.0, 7.3 and 7.4 so far:
   kind, and runs with its own driver, controllers powered, until a
   release of this package adds the series.
 
-A kernel without the Thunderbolt driver also gets no `apple_t1_sleep`
-and no `apple_ec_wake`. Nothing else changes in any of these cases.
+A kernel without the Thunderbolt driver also gets no `apple_t1_sleep`,
+no `apple_ec_wake` and no `apple_charger_port`. Nothing else changes in
+any of these cases.
 
 ## What changes on the machine
 
@@ -304,11 +369,12 @@ and no `apple_ec_wake`. Nothing else changes in any of these cases.
 - `apple_t1_sleep.ko*` goes beside it. The kernel loads it at boot on
   every Mac with a T1, by the firmware's T1 device, and it takes that
   device on the MacBookPro14,3 only.
-- `apple_ec_wake.ko*` goes there too. The kernel loads it at boot on the
-  MacBookPro14,3, by the model's name.
+- `apple_ec_wake.ko*` and `apple_charger_port.ko*` go there too. The
+  kernel loads them at boot on the MacBookPro14,3, by the model's name,
+  `apple_charger_port` only if its parameter `ports` is set.
 - `/usr/lib/mbp143-thunderbolt/reloadDriver` reloads the driver and
-  loads or unloads `apple_t1_sleep` and `apple_ec_wake` after an
-  install, an upgrade or a removal (see "Install"). On Arch and CachyOS two pacman hooks in
+  loads or unloads the other three modules after an install, an upgrade
+  or a removal (see "Install"). On Arch and CachyOS two pacman hooks in
   `/usr/share/libalpm/hooks` run it, after DKMS has built the driver and
   before DKMS removes it; on Ubuntu the package's own scripts do.
 - `/usr/lib/mbp143-thunderbolt/checkFaults` warns after an install or an
@@ -324,10 +390,11 @@ and no `apple_ec_wake`. Nothing else changes in any of these cases.
 | `drivers/thunderbolt/apple.c` | the power-off, S3 and the wait for the TS3 Plus, a new file of the kernel's Thunderbolt driver; the same for every kernel series |
 | `drivers/platform/x86/apple_t1_sleep.c` | the driver that tells the T1 of every S3: it takes the firmware's T1 device `APP7777` and calls its `SOCW` with 0 before each S3 and 1 after the wake; the same for every kernel series |
 | `drivers/platform/x86/apple_ec_wake.c` | the module that writes zeros to the EC's record of wake events (eight bytes from 0x6c) before and after every sleep; the same for every kernel series |
+| `drivers/platform/x86/apple_charger_port.c` | the hardware fault mitigation for a USB-C port, off by default: restarts that port's USB-C controller before a sleep with a full battery, through the SMC keys `D<port>VC` and `AC-E`; the same for every kernel series |
 | `patches/7.3.patch` | the hooks that call it, for kernel 7.3 (mainline 7.3.6, which CachyOS's 7.3.6-1 uses unchanged): `pci.c`, `quirks.c`, `switch.c`, `tb.c`, `tb.h`, `Makefile`; with a description at the top |
 | `patches/7.4.patch` | the same hooks for kernel 7.4 (mainline 7.4) |
 | `patches/7.0.patch` | the same hooks for kernel 7.0 (Ubuntu 26.04's 7.0.0-44): in `nhi.c` instead of `pci.c`, which 7.0 does not have |
-| `dkms.conf`, `Kbuild`, `packaging/dkms/dkmsPrepare` | the DKMS build of the three modules: the kernel's own `drivers/thunderbolt`, `apple.c` added, the patch of the kernel's series applied; on Ubuntu from `linux-source`, elsewhere from the copy below. A kernel it does not fit (a series without a patch, another `thunderbolt.h`) is skipped with one line and keeps its own driver |
+| `dkms.conf`, `Kbuild`, `packaging/dkms/dkmsPrepare` | the DKMS build of the four modules: the kernel's own `drivers/thunderbolt`, `apple.c` added, the patch of the kernel's series applied; on Ubuntu from `linux-source`, elsewhere from the copy below. A kernel it does not fit (a series without a patch, another `thunderbolt.h`) is skipped with one line and keeps its own driver |
 | `packaging/dkms/kernel/7.3.6`, `packaging/dkms/kernel/7.4.0` | mainline 7.3.6's and 7.4's `drivers/thunderbolt` and `include/linux/thunderbolt.h`, for distributions without a kernel source package; a kernel whose `thunderbolt.h` differs is refused |
 | `packaging/dkms/vendorKernel` | adds such a copy for another kernel version, from kernel.org |
 | `packaging/reloadDriver` | reloads the Thunderbolt driver after the package is installed, upgraded or removed, unless a Thunderbolt device is connected |

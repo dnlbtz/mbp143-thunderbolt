@@ -4,15 +4,48 @@
 # the packages after an install or an upgrade, or by hand:
 # sudo /usr/lib/mbp143-thunderbolt/checkFaults
 #
+# A USB-C port that ends S3 with a full battery (apple_charger_port): its
+# controller restarts while the charger is in it. The SMC counts the
+# attaches (key D<port>CA) and the detaches (D<port>CD) of each port, and a
+# restart adds an attach without a detach. On a good port the two differ
+# by 0, or by 1 with something plugged in; on the one faulty port known
+# they differed by 310.
+#
 # A T1 that ends every S3 (apple_t1_sleep hold_answer=1): the T1 does not
 # answer the firmware at the S3 entry, and the firmware has it switch
 # itself off. So after an S3 it is gone from USB until the next restart.
 # Before the first S3 after a restart this fault does not show.
 #
-# Reads only. Always ends with 0. Prints nothing on another model.
+# Reads only: applesmc's key_at_index picks the key to read. Always ends
+# with 0. Prints nothing on another model.
+
+limit=10
 
 read -r model 2>/dev/null </sys/class/dmi/id/product_name
 [ "$model" = "MacBookPro14,3" ] || exit 0
+
+# The SMC key picked last: its value, two bytes, high byte first
+value() {
+	od -An -tu1 "$smc/key_at_index_data" 2>/dev/null |
+		{ read -r hi lo _ && echo $((hi * 256 + lo)); }
+}
+
+read_counters() {
+	for smc in /sys/devices/platform/applesmc.*; do break; done
+	[ -w "$smc/key_at_index" ] || return
+	read -r keys <"$smc/key_count"
+	i=0
+	while [ $i -lt $((keys)) ]; do
+		echo $i 2>/dev/null >"$smc/key_at_index"
+		read -r key 2>/dev/null <"$smc/key_at_index_name"
+		case $key in
+		D[1-4]CA) eval "attach${key%CA}=\$(value)" ;;
+		D[1-4]CD) eval "detach${key%CD}=\$(value)" ;;
+		E*) break ;;	# the keys are sorted
+		esac
+		i=$((i + 1))
+	done
+}
 
 t1_gone() {
 	[ -e /sys/bus/acpi/devices/APP7777:00 ] || return 1
@@ -30,6 +63,53 @@ t1_gone() {
 	done
 	return 0
 }
+
+read_counters
+faulty='' list=''
+for port in 1 2 3 4; do
+	eval "a=\$attachD$port d=\$detachD$port"
+	[ -n "$a" ] && [ -n "$d" ] || continue
+	more=$(((a - d) & 65535))	# 16 bit counters
+	[ $more -ge $limit ] && [ $more -lt 32768 ] || continue
+	case $port in
+	1) place="left rear" ;;
+	2) place="left near" ;;
+	3) place="right rear" ;;
+	4) place="right near" ;;
+	esac
+	faulty=${faulty:+$faulty,}$port
+	list="$list
+     port $port ($place): $a attaches, $d detaches"
+done
+read -r set 2>/dev/null </sys/module/apple_charger_port/parameters/ports
+
+if [ -n "$faulty" ] && [ "$set" = "$faulty" ]; then
+	echo "mbp143-thunderbolt: the mitigation for USB-C port $faulty is on"
+elif [ -n "$faulty" ]; then
+cat <<TEXT
+
+  ****************************************************************
+  *  WARNING: a USB-C port of this MacBook may have a HARDWARE   *
+  *  FAULT that ends suspend and hibernation.                    *
+  ****************************************************************
+$list
+
+  Its controller seems to restart by itself: it has counted far more
+  attaches than detaches. With the charger in such a port and the
+  battery full, the machine wakes by itself from S3 and switches
+  itself on again after a hibernation.
+
+  Charging through another port avoids it. To keep charging through
+  this one, turn on the mitigation and restart the computer:
+
+  echo 'options apple_charger_port ports=$faulty' |
+    sudo tee /etc/modprobe.d/apple_charger_port.conf
+
+  More: https://github.com/dnlbtz/mbp143-thunderbolt
+        "Hardware fault mitigations"
+
+TEXT
+fi
 
 if t1_gone; then
 cat <<TEXT
