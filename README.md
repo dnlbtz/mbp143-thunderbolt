@@ -245,7 +245,9 @@ Wi-Fi stick in and one s2idle, both controllers back each time; the
 Ubuntu package installed over 1.0.1 on Ubuntu 26.04, both modules built
 for 7.0.0-43 and 7.0.0-44, and removed. Version 1.2.0 with kernel 7.4.0
 on one MacBookPro14,3 under CachyOS; its Ubuntu package is built but not
-tested.
+tested. Version 1.2.1 with kernel 7.4.0 on two MacBookPro14,3 under
+CachyOS; the Ubuntu package installed and removed on Ubuntu 26.04, the
+four modules built for 7.0.0-44.
 
 ## Install
 
